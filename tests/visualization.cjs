@@ -6,7 +6,8 @@ const source = readFileSync(process.argv[2] || '/tmp/regenradar-test.js', 'utf8'
 function extract(start, end) { return source.slice(source.indexOf(start), source.indexOf(end, source.indexOf(start))); }
 const calls = [];
 const context = vm.createContext({
-    Math, Number, console,
+    Math, Number, console, setTimeout:() => 1, clearTimeout() {}, wrRadarPayload:null,
+    wrColors:null, wrFrames:[], wrRadarLayer:null,
     document: {visibilityState: 'hidden', getElementById() { return null; }},
     wrMap: {attributionControl: {
         addAttribution(value) { calls.push(['add', value]); },
@@ -17,6 +18,8 @@ const context = vm.createContext({
     wrRadarCacheKey(f) { return String(f.time); }, wrShowFrame() {},
     wrPlayAnimation() { calls.push(['play']); }
 });
+vm.runInContext(extract('let wrLastImage', 'function wrSetPlayState('), context);
+vm.runInContext(extract('const wrPending', 'function wrAttachTileDebug('), context);
 vm.runInContext(extract('function wrMeteoswissLatitude(', 'async function wrBuildMeteoswissImage('), context);
 vm.runInContext(extract('function wrLv95FromWgs84(', 'function wrMeteoswissColor('), context);
 vm.runInContext(extract('function wrRadarColor(', '// Leaflet imageOverlay'), context);
@@ -50,6 +53,13 @@ for (const [dbz, rgba] of [[15, [136,221,238,255]], [35, [255,238,0,255]], [50, 
 }
 console.log('PASS official palette and physical conversion');
 
+const now = Math.floor(Date.now()/1000);
+context.wrRenderRadar({provider:'rainbow', snapshot:now-3600, frames:[{time:now+3600}]});
+assert.match(context.wrFrameTime({time:now+3600}), /Veraltet/);
+context.wrRenderRadar({provider:'rainbow', frames:[]});
+assert.equal(context.wrFrames.length,1,'Keep last timeline on metadata failure');
+console.log('PASS stale snapshot and metadata fallback');
+
 const tileEvents = {};
 const tileLayer = {on(name, callback) { tileEvents[name] = callback; }};
 context.wrRadarLayer = tileLayer;
@@ -59,7 +69,7 @@ context.wrUpdateTileDebug = () => {};
 context.wrFrameTime = () => '20:50:00';
 const statusMessages = [];
 context.wrSetText = (id, value) => statusMessages.push(value);
-vm.runInContext(extract('function wrAttachTileDebug(', 'function wrGetH5Module('), context);
+vm.runInContext(extract('function wrAttachTileDebug(', 'let wrH5Queue'), context);
 context.wrAttachTileDebug(tileLayer, {time:1}, 'tile', 'test');
 tileEvents.tileerror({coords:{z:7,x:65,y:44}});tileEvents.load();
 assert.equal(tileLayer.wrLoadError, true);
@@ -116,3 +126,55 @@ vm.runInContext(extract('function wrHandlePayload(', 'function handleMessage('),
 context.wrHandlePayload({type:'reload',data:{config:context.wrConfig}});
 assert.equal(reloadRequests, 1, 'HTML reload must refresh the embedded document, not only map configuration');
 console.log('PASS original HTML reload behavior restored');
+
+// Simulate throttling and failures without making upstream requests.
+const delays = [];
+const scheduler = vm.createContext({
+    document:{visibilityState:'visible'}, setTimeout(fn,ms){delays.push(ms);return 1;},
+    clearTimeout(){}, wrRadarLayer:null, wrShowStatus(){}, wrMap:{removeLayer(){}},
+    wrRadarObjectUrlCache:{}, wrRadarLoadedAtCache:{}, wrRadarLayerCache:{}
+});
+vm.runInContext(extract('const wrPending', 'function wrAttachTileDebug('), scheduler);
+vm.runInContext(`
+    wrRequests.push(...Array(90).fill(Date.now()));
+    wrJobs.push({url:'tile'});
+    wrPump();
+`, scheduler);
+assert.ok(delays[0] > 59000 && delays[0] <= 60000);
+assert.equal(vm.runInContext('wrJobs.length',scheduler), 1);
+vm.runInContext(`
+    wrRadarLayer = {};
+    for(let i=0;i<4;i++) {
+        wrRetries.set('a',i);
+        wrRadarLayer.wrRetryTimer=null;
+        wrRetry(wrRadarLayer,{},'a');
+    }
+`,scheduler);
+assert.deepEqual(delays.slice(1),[5000,15000,60000]);
+console.log('PASS RainViewer rolling limit and bounded retry schedule');
+
+(async () => {
+    const events = {};
+    const layer = {on(name,fn){events[name]=fn;},fire(name){events[name]();}};
+    const cleanup = [];
+    const h5 = {
+        ready:Promise.resolve({FS:{writeFile(){},unlink(path){cleanup.push(path);}}}),
+        File:class {get(){throw Error('damaged dataset');} close(){cleanup.push('closed');}}
+    };
+    Object.assign(context, {h5wasm:h5, wrH5ReadyPromise:null, AbortController,
+        fetch:async()=>({ok:true,arrayBuffer:async()=>new ArrayBuffer(1)}),
+        wrRadarLayer:layer, wrRadarPayload:{provider:'meteoswiss'}});
+    context.window.h5wasm=h5;
+    context.document.createElement=()=>({});
+    vm.runInContext(extract('let wrH5Queue', 'let wrColors') + extract('function wrGetH5Module(', 'function wrLv95FromWgs84(')
+        + extract('async function wrBuildMeteoswissImage(', 'function wrBuildRadarLayer('),context);
+    const frame={time:123,url:'fake'};
+    context.wrAttachTileDebug(layer,frame,'image','ms');
+    context.wrQueueImage(frame,layer,'ms');
+    events.load();
+    assert.equal(layer.wrLoading,true,'Transparent placeholder cannot complete a frame');
+    await vm.runInContext('wrH5Queue',context);
+    assert.deepEqual(cleanup,['closed','/tmp/rzc-123.h5']);
+    assert.ok(layer.wrLoadError && layer.wrRetryTimer,'Broken HDF5 frame must be retried');
+    console.log('PASS damaged HDF5, placeholder, cleanup and retry');
+})().catch(error=>{console.error(error); process.exitCode=1;});

@@ -2,6 +2,9 @@
 // Run with PHP CLI; these host doubles do not replace an IP-Symcon integration test.
 class IPSModuleStrict
 {
+    private array $buffers = [];
+    protected function GetBuffer($name) { return $this->buffers[$name] ?? ''; }
+    protected function SetBuffer($name, $value) { $this->buffers[$name] = $value; return true; }
     public int $InstanceID = 12345;
     public array $properties = [];
     public array $attributes = [];
@@ -22,6 +25,8 @@ class IPSModuleStrict
     protected function UpdateVisualizationValue($value) { $this->messages[] = json_decode($value, true, 512, JSON_THROW_ON_ERROR); }
     protected function SendDebug(...$args) {}
 }
+function IPS_SemaphoreEnter($name, $timeout) { return true; }
+function IPS_SemaphoreLeave($name) {}
 function IPS_GetInstanceListByModuleID($id) { return []; }
 function IPS_SetProperty($id, $name, $value) {
     global $module;
@@ -172,13 +177,13 @@ foreach ([[], ['cpc-test.h5' => ['href' => 'https://example.invalid/cpc.h5']],
     check(str_contains($fixture->requests[1]['url'], '/items/' . gmdate('Ymd', $previousFrame) . '-ch'), 'Second STAC item must use yesterday in UTC');
 }
 $assets = [];
-for ($i = 13; $i >= 0; $i--) $assets += meteoAsset($midnight + $i * 300);
+for ($i = 26; $i >= 0; $i--) $assets += meteoAsset($midnight + $i * 300);
 $fixture = new RainbowDiagnosticFixture();
 $fixture->Create();
 $fixture->responses = [meteoResponse($assets)];
 $payload = $meteoMethod->invoke($fixture);
 check(count($fixture->requests) === 1, 'Current RZC assets must avoid unnecessary fallback requests');
-check(count($payload['frames']) === 12 && $payload['frames'][0]['time'] === $midnight + 600 && $payload['frames'][11]['time'] === $midnight + 3900, 'Keep the latest 12 frames in chronological order');
+check(count($payload['frames']) === 25 && $payload['frames'][0]['time'] === $midnight + 600 && $payload['frames'][24]['time'] === $midnight + 7800, 'Keep the latest 25 frames in chronological order');
 $fixture = new RainbowDiagnosticFixture();
 $fixture->Create();
 $fixture->responses = [meteoResponse([]), meteoResponse([]), meteoResponse([])];
@@ -192,3 +197,43 @@ $fixture->responses = [
 $payload = $meteoMethod->invoke($fixture);
 check(count($fixture->requests) === 3 && count($payload['frames']) === 1, 'Missing current item and empty yesterday must still allow the last supported fallback day');
 echo "PASS MeteoSwiss rollover, missing/unusable RZC assets, UTC day selection, sorting and bounded fallback\n";
+
+$fixture = new RainbowDiagnosticFixture();
+$fixture->Create();
+$yesterday = [];
+for ($i = 1; $i <= 25; $i++) $yesterday += meteoAsset($midnight - $i * 300);
+$fixture->responses = [meteoResponse(meteoAsset($midnight)), meteoResponse($yesterday)];
+$payload = $meteoMethod->invoke($fixture);
+check(array_column($payload['frames'], 'time') === range($midnight - 7200, $midnight, 300), 'Merge 25 frames across UTC midnight');
+echo "PASS exact two-hour history across UTC midnight\n";
+$proxy = new RainbowDiagnosticFixture();
+$proxy->Create();
+$proxy->properties['RadarProvider'] = 'rainbow';
+$proxy->properties['RainbowApiKey'] = 'TEST_KEY_DO_NOT_PRINT';
+$proxy->properties['RainbowForecastHours'] = 4;
+$proxy->responses = [
+    ['status' => 200, 'error' => 0, 'body' => '{"snapshot":1792957800}'],
+    ['status' => 200, 'error' => 0, 'body' => $png]
+];
+$page = $proxy->GetVisualizationTile();
+$proxy->UpdateRadar();
+$frames = end($proxy->messages)['data']['frames'];
+check(count($proxy->requests) === 1 && count($frames) === 37, 'Metadata shared across init and refresh');
+check($frames[0]['snapshot'] === 1792950600 && $frames[36]['offset'] === 14400, 'Rainbow history and forecast');
+$tile = ['id'=>'a-1', 'snapshot'=>1792957800, 'offset'=>0, 'z'=>7, 'x'=>64, 'y'=>64];
+foreach ([['x'=>128], ['z'=>13], ['offset'=>1], ['snapshot'=>123]] as $invalid) {
+    $proxy->RequestAction('RainbowTile', json_encode($invalid + $tile));
+    check(end($proxy->messages)['data']['status'] >= 400, 'Reject tiles outside timeline or grid');
+}
+for ($i = 0; $i < 2; $i++) {
+    $proxy->RequestAction('RainbowTile', json_encode($tile));
+    check(end($proxy->messages)['data']['png'] === base64_encode($png), 'Unchanged native PNG via SDK');
+}
+check(count($proxy->requests) === 2, 'PNG cache missed');
+check(!str_contains($page . json_encode([$proxy->attributes, $proxy->messages, $proxy->debug]), 'TEST_KEY_DO_NOT_PRINT'), 'No key in HTML, messages, attributes or debug');
+$proxy->responses = [['status'=>429, 'error'=>0, 'body'=>'']];
+foreach ([65,66] as $x) {
+    $proxy->RequestAction('RainbowTile', json_encode(['x'=>$x] + $tile));
+    check(end($proxy->messages)['data']['status'] === 429, 'Observe server cooldown');
+}
+echo "PASS Rainbow server-side tiles, cache, scope, cooldown and key isolation\n";

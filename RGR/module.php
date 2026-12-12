@@ -44,6 +44,9 @@ class Regenradar extends IPSModuleStrict
                 : 1
         );
 
+        $this->SetBuffer('RadarMetadata', '');
+        // Bisher enthielt die Signatur unter Umständen die vollständige Tile-URL.
+        $this->WriteAttributeString('LastRadarFrameSignature', '');
         // Wetter- und Forecast-Variablen überwachen: bei VM_UPDATE sofort nur die Wetterdaten neu senden.
         $this->RefreshWeatherWatchRegistrations();
 
@@ -76,6 +79,10 @@ class Regenradar extends IPSModuleStrict
     public function RequestAction(string $Ident, mixed $Value): void
     {
         switch ($Ident) {
+            case 'RainbowTile':
+                $this->SendRainbowTile((string) $Value);
+                return;
+
             case 'RefreshRadar':
                 $this->UpdateRadar();
                 return;
@@ -264,7 +271,7 @@ class Regenradar extends IPSModuleStrict
 
         return <<<HTML
 <div id="wetterradar-root" class="wr-root">
-    <link rel="stylesheet" href="https://unpkg.com/leaflet/dist/leaflet.css">
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
 
     <style>
         .wr-root {
@@ -723,8 +730,7 @@ class Regenradar extends IPSModuleStrict
     <div id="wr-status" class="wr-panel">Initialisierung...</div>
 </div>
 
-<script src="https://unpkg.com/leaflet/dist/leaflet.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/h5wasm@0.10.3/dist/iife/h5wasm.min.js"></script>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 
 <script>
 (function wrScaleByTile(){
@@ -795,7 +801,7 @@ function wrShowForecastTooltip(entry, f) {
     const t = document.createElement('div');
     t.className = 'tooltip';
     t.innerHTML =
-        "<b style='display:block; margin-bottom:4px;'>" + (f.description || 'Vorhersage') + "</b>" +
+        "<b style='display:block; margin-bottom:4px;'>" + wrEscapeHtml(f.description || 'Vorhersage') + "</b>" +
         "<div>💧 " + wrNumber(f.humidity, 0) + " %</div>" +
         "<div>🌡️ " + Math.round(Number(f.max || 0)) + "° / " + Math.round(Number(f.min || 0)) + "°</div>" +
         "<div>💨 " + Math.round(Number(f.wind || 0)) + " km/h</div>" +
@@ -823,9 +829,36 @@ function wrShowForecastTooltip(entry, f) {
 }
 
 
+let wrLastImage = null;
+let wrMetadataFailed = false;
+
 function wrFrameTime(frame) {
     if (!frame || !frame.time) return 'Keine Radarframes';
-    return new Date(Number(frame.time) * 1000).toLocaleTimeString();
+    const time = new Date(frame.time * 1000);
+    const stamp = (time.toDateString() === new Date().toDateString() ? '' : time.toLocaleDateString('de-CH') + ' ') + time.toLocaleTimeString();
+    const latest = wrRadarPayload.provider === 'rainbow' ? wrRadarPayload.snapshot : wrFrames[wrFrames.length - 1].time;
+    const minutes = Math.floor((Date.now() / 1000 - latest) / 60);
+    const swiss = wrRadarPayload.provider === 'meteoswiss';
+    if (minutes >= (swiss ? 15 : 25)) {
+        return (minutes >= (swiss ? 30 : 45) ? '⚠ Veraltet · ' : '⚠ ') + stamp + ' · Daten ' + minutes + ' Min. alt';
+    }
+    return wrMetadataFailed ? '⚠ Aktualisierung fehlgeschlagen · ' + stamp : stamp;
+}
+
+function wrKeepImage(layer, frame) {
+    if (wrLastImage && wrLastImage.layer !== layer) wrLastImage.layer.setOpacity(0);
+    wrLastImage = {layer, frame};
+    layer.setOpacity(0.5);
+}
+
+function wrShowStatus(layer, frame) {
+    const fallback = wrLastImage && !wrLastImage.layer.wrDisposed ? ' · ' + wrFrameTime(wrLastImage.frame) : '';
+    let label = wrFrameTime(frame);
+    if (layer.wrLoadError) label = (layer.wrController ? 'Radarbild nicht erreichbar' : 'Radartiles nicht erreichbar') + fallback;
+    else if (layer.wrLoading && wrRadarPayload.provider === 'meteoswiss') label = 'Lädt…' + fallback;
+    else if (layer.wrLoading && wrPauseUntil > Date.now()) label = 'Anfragelimit · Pause';
+    else if (layer.wrLoading && wrRequests.length >= 90 && wrJobs.length) label = 'Lädt… · ' + label;
+    wrSetText('wr-frame-time', label);
 }
 
 function wrSetPlayState(isPlaying) {
@@ -878,85 +911,278 @@ function wrUpdateTileDebug() {
         '<div class="wr-debug-line">Status: ' + (wrTileDebugStats.complete ? 'vollständig' : 'lädt') + '</div>';
 }
 
-function wrAttachTileDebug(layer, frame, layerType, cacheKey) {
-    if (!layer || !frame) return layer;
+// Gemeinsame Warteschlange pro Kachel. Nur der sichtbare Layer darf neue Tiles laden.
+const wrPending = new Map();
+const wrImages = new Map();
+const wrRequests = [];
+const wrJobs = [];
+const wrRetries = new Map();
+let wrActive = 0;
+let wrPauseUntil = 0;
+let wrWake = null;
+let wrSerial = 0;
+const wrClient = Math.random().toString(36).slice(2);
 
-    const frameLabel = frame.time ? new Date(Number(frame.time) * 1000).toLocaleTimeString() : '-';
-    wrTileDebugStats = {
-        frame: frameLabel,
-        provider: wrRadarPayload && wrRadarPayload.provider ? wrRadarPayload.provider : '-',
-        source: layerType === 'image' ? 'Neu geladen (HDF5 → PNG)' : 'Neu angefordert',
-        loadedAt: '-',
-        started: 0,
-        loaded: 0,
-        errors: 0,
-        complete: false
-    };
-    wrUpdateTileDebug();
+function wrReceiveTile(data) {
+    const resolve = wrPending.get(data.id);
+    if (resolve) resolve(data);
+}
 
-    if (layerType === 'image') {
-        wrTileDebugStats.started = 1;
-        wrUpdateTileDebug();
-        layer.on('load', function() {
-            const loadedAt = new Date().toLocaleTimeString();
-            if (cacheKey) wrRadarLoadedAtCache[cacheKey] = loadedAt;
-            wrTileDebugStats.loaded = 1;
-            wrTileDebugStats.loadedAt = loadedAt;
-            wrTileDebugStats.complete = true;
-            wrUpdateTileDebug();
-        });
-        layer.on('error', function() {
-            wrTileDebugStats.errors++;
-            wrTileDebugStats.complete = true;
-            wrUpdateTileDebug();
-        });
-        return layer;
-    }
-
-    const failedTiles = new Set();
-    const tileKey = event => event && event.coords
-        ? [event.coords.z, event.coords.x, event.coords.y].join('/') : 'unknown';
-    layer.on('tileloadstart', function() {
-        wrTileDebugStats.started++;
-        wrTileDebugStats.complete = false;
-        wrUpdateTileDebug();
-    });
-    layer.on('tileload', function(event) {
-        failedTiles.delete(tileKey(event));
-        layer.wrLoadError = failedTiles.size > 0;
-        wrTileDebugStats.loaded++;
-        wrUpdateTileDebug();
-    });
-    layer.on('tileunload', function(event) {
-        failedTiles.delete(tileKey(event));
-        layer.wrLoadError = failedTiles.size > 0;
-    });
-    layer.on('tileerror', function(event) {
-        failedTiles.add(tileKey(event));
-        layer.wrLoadError = true;
-        wrTileDebugStats.errors++;
-        wrUpdateTileDebug();
-    });
-    layer.on('load', function() {
-        layer.wrLoadError = failedTiles.size > 0;
-        if (wrRadarLayer === layer) {
-            wrSetText('wr-frame-time', layer.wrLoadError ? 'Radartiles nicht erreichbar (API/Schlüssel/Limit prüfen)' : wrFrameTime(frame));
+function wrRequestRainbow(frame, coords, signal) {
+    return new Promise((resolve, reject) => {
+        const id = wrClient + '-' + (++wrSerial);
+        const timer = setTimeout(cancel, 16000);
+        function cleanup() {
+            wrPending.delete(id);
+            clearTimeout(timer);
+            signal.removeEventListener('abort', cancel);
         }
-        const loadedAt = new Date().toLocaleTimeString();
-        if (cacheKey) wrRadarLoadedAtCache[cacheKey] = loadedAt;
-        wrTileDebugStats.loadedAt = loadedAt;
-        wrTileDebugStats.complete = true;
-        wrUpdateTileDebug();
+        function cancel() {
+            cleanup();
+            reject(new Error('Rainbow-Anfrage abgebrochen'));
+        }
+        signal.addEventListener('abort', cancel, {once:true});
+        wrPending.set(id, data => {
+            cleanup();
+            resolve(data);
+        });
+        try {
+            const result = requestAction('RainbowTile', JSON.stringify({
+                id, snapshot:frame.snapshot, offset:frame.offset, z:coords.z, x:coords.x, y:coords.y
+            }));
+            if (result === false) cancel();
+            else Promise.resolve(result).catch(cancel);
+        } catch (e) { cancel(); }
     });
+}
 
+async function wrFetchTile(job) {
+    const {controller, frame, coords, url, image, done, key} = job;
+    const signal = controller.signal;
+    const timer = setTimeout(() => controller.abort(), 18000);
+    try {
+        const response = url ? await fetch(url, {signal, cache:job.retry ? 'reload' : 'default'})
+                             : await wrRequestRainbow(frame, coords, signal);
+        if (response.status === 429) {
+            wrPauseUntil = Date.now() + 60000;
+            if (wrRadarLayer && !job.disposed) wrShowStatus(wrRadarLayer, frame);
+        }
+        if (response.status !== 200) throw new Error('HTTP ' + response.status);
+        const src = url ? await response.blob() : 'data:image/png;base64,' + response.png;
+        if (!job.disposed) {
+            wrImages.set(key, src);
+            if (wrImages.size > 512) wrImages.delete(wrImages.keys().next().value);
+            wrUseImage(job, src);
+        }
+    } catch (error) {
+        if (!job.disposed) done(error, image);
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+function wrUseImage(job, src) {
+    const {image, done, key} = job;
+    image.onload = () => { if (!job.disposed) done(null, image); };
+    image.onerror = () => {
+        wrImages.delete(key);
+        if (!job.disposed) done(new Error('PNG nicht lesbar'), image);
+    };
+    if (typeof src === 'string') image.src = src;
+    else image.src = job.blobUrl = URL.createObjectURL(src);
+}
+
+function wrPump() {
+    clearTimeout(wrWake);
+    if (document.visibilityState === 'hidden') return;
+    while (wrActive < 4 && wrJobs.length) {
+        const job = wrJobs[0];
+        if (job.disposed) { wrJobs.shift(); continue; }
+        const now = Date.now();
+        while (wrRequests.length && wrRequests[0] <= now - 60000) wrRequests.shift();
+        const wait = Math.max(wrPauseUntil, job.url && wrRequests.length >= 90 ? wrRequests[0] + 60000 : 0) - now;
+        if (wait > 0) {
+            if (wrRadarLayer) wrShowStatus(wrRadarLayer, job.frame);
+            wrWake = setTimeout(wrPump, wait);
+            return;
+        }
+        wrJobs.shift();
+        if (job.url) wrRequests.push(now);
+        wrActive++;
+        wrFetchTile(job).finally(() => { wrActive--; wrPump(); });
+    }
+}
+
+function wrPngLayer(frame, template, maxNativeZoom) {
+    const layer = L.gridLayer({tileSize:256, opacity:0, maxNativeZoom, maxZoom:18, updateWhenIdle:true});
+    layer.createTile = function(coords, done) {
+        const image = new Image();
+        image.alt = '';
+        const url = template ? L.Util.template(template, coords) : null;
+        const key = url || [frame.snapshot, frame.offset, coords.z, coords.x, coords.y].join('/');
+        const job = {frame, coords, done, image, key, url, retry:wrRetries.has(layer.wrKey), controller:new AbortController()};
+        image.wrJob = job;
+        if (wrImages.has(key)) wrUseImage(job, wrImages.get(key));
+        else {
+            wrJobs.push(job);
+            queueMicrotask(wrPump);
+        }
+        return image;
+    };
+    layer.on('tileunload', event => {
+        const job = event.tile.wrJob;
+        if (!job) return;
+        job.disposed = true;
+        job.controller.abort();
+        job.image.onload = job.image.onerror = null;
+        if (job.blobUrl) URL.revokeObjectURL(job.blobUrl);
+        delete job.image.wrJob;
+    });
     return layer;
 }
 
+function wrRetry(layer, frame, key) {
+    if (layer.wrDisposed || layer.wrRetryTimer || wrRadarLayer !== layer) return;
+    const attempt = wrRetries.get(key) || 0;
+    if (attempt >= 3) return;
+    const delay = Math.max([5000, 15000, 60000][attempt], wrPauseUntil - Date.now());
+    layer.wrRetryTimer = setTimeout(() => {
+        layer.wrRetryTimer = null;
+        if (wrRadarLayer !== layer || !layer.wrLoadError || document.visibilityState !== 'visible') return;
+        wrRetries.set(key, attempt + 1);
+        wrDisposeLayer(key, layer);
+        wrShowFrame(wrFrameIndex);
+    }, delay);
+}
+
+function wrDisposeLayer(key, layer) {
+    layer.wrDisposed = true;
+    clearTimeout(layer.wrRetryTimer);
+    if (layer.wrController) layer.wrController.abort();
+    wrMap.removeLayer(layer);
+    if (wrRadarLayer === layer) wrRadarLayer = null;
+    delete wrRadarLayerCache[key];
+    if (wrRadarObjectUrlCache[key]) URL.revokeObjectURL(wrRadarObjectUrlCache[key]);
+    delete wrRadarObjectUrlCache[key];
+    delete wrRadarLoadedAtCache[key];
+}
+function wrAttachTileDebug(layer, frame, layerType, cacheKey) {
+    const stats = layer.wrStats = {
+        frame: new Date(frame.time * 1000).toLocaleTimeString(),
+        provider: wrRadarPayload.provider,
+        source: layerType === 'image' ? 'HDF5 → PNG' : 'Neu angefordert',
+        loadedAt:'-', started:0, loaded:0, errors:0, complete:false
+    };
+    function display() {
+        if (wrRadarLayer !== layer || layer.wrDisposed) return;
+        wrTileDebugStats = stats;
+        wrUpdateTileDebug();
+    }
+    function complete(failed) {
+        if (layer.wrDisposed) return;
+        layer.wrLoading = false;
+        layer.wrLoadError = failed;
+        stats.complete = true;
+        if (!failed) {
+            stats.loadedAt = new Date().toLocaleTimeString();
+            wrRadarLoadedAtCache[cacheKey] = stats.loadedAt;
+            wrRetries.delete(cacheKey);
+            if (layerType === 'image' && wrRadarLayer === layer) wrKeepImage(layer, frame);
+        } else {
+            wrRetry(layer, frame, cacheKey);
+        }
+        if (wrRadarLayer === layer) wrShowStatus(layer, frame);
+        display();
+    }
+    if (layerType === 'image') {
+        stats.started = 1;
+        layer.on('load', () => {
+            if (!layer.wrRealImage) return;
+            stats.loaded = 1;
+            complete(false);
+        });
+        layer.on('error', () => { stats.errors++; complete(true); });
+        return layer;
+    }
+    const failedTiles = new Set();
+    const tileKey = event => event && event.coords
+        ? [event.coords.z, event.coords.x, event.coords.y].join('/') : 'unknown';
+    layer.on('tileloadstart', () => {
+        stats.started++;
+        stats.complete = false;
+        layer.wrLoading = true;
+        display();
+    });
+    function clearFailure(event) {
+        failedTiles.delete(tileKey(event));
+        layer.wrLoadError = failedTiles.size > 0;
+    }
+    layer.on('tileload', event => { clearFailure(event); stats.loaded++; display(); });
+    layer.on('tileunload', clearFailure);
+    layer.on('tileerror', event => {
+        failedTiles.add(tileKey(event));
+        layer.wrLoadError = true;
+        stats.errors++;
+        display();
+    });
+    layer.on('load', () => complete(failedTiles.size > 0));
+    return layer;
+}
+
+let wrH5Queue = Promise.resolve();
+let wrProjection = null;
+let wrColors = null;
+
 function wrGetH5Module() {
     if (!wrH5ReadyPromise) {
-        wrH5ReadyPromise = h5wasm.ready;
+        wrH5ReadyPromise = new Promise((resolve, reject) => {
+            if (window.h5wasm) return resolve(window.h5wasm.ready);
+            const script = document.createElement('script');
+            const timer = setTimeout(() => script.onerror(), 20000);
+            script.src = 'https://cdn.jsdelivr.net/npm/h5wasm@0.10.3/dist/iife/h5wasm.min.js';
+            script.onload = () => {
+                clearTimeout(timer);
+                if (window.h5wasm) resolve(window.h5wasm.ready);
+                else reject(new Error('HDF5 fehlt'));
+            };
+            script.onerror = () => {
+                clearTimeout(timer);
+                script.remove();
+                reject(new Error('HDF5 nicht verfügbar'));
+            };
+            document.head.appendChild(script);
+        }).catch(error => { wrH5ReadyPromise = null; throw error; });
     }
     return wrH5ReadyPromise;
+}
+
+function wrProjectionIndices(bounds, width, height) {
+    const key = JSON.stringify([bounds, width, height]);
+    if (wrProjection && wrProjection.key === key) return wrProjection.indices;
+    const [[south, west], [north, east]] = bounds;
+    const indices = new Int32Array(width * height).fill(-1);
+    for (let y = 0; y < height; y++) {
+        const lat = wrMeteoswissLatitude(y, height, south, north);
+        for (let x = 0; x < width; x++) {
+            const lon = west + ((x + 0.5) / width) * (east - west);
+            const [e, n] = wrLv95FromWgs84(lat, lon);
+            const sx = Math.floor((e - 2255000) / 1000);
+            const sy = Math.floor((1480000 - n) / 1000);
+            if (sx >= 0 && sx < width && sy >= 0 && sy < height) indices[y * width + x] = sy * width + sx;
+        }
+    }
+    wrProjection = {key, indices};
+    return indices;
+}
+
+function wrQueueImage(frame, layer, key) {
+    layer.wrController = new AbortController();
+    layer.wrLoading = true;
+    wrH5Queue = wrH5Queue.then(() => {
+        if (!layer.wrDisposed) return wrBuildMeteoswissImage(frame, layer, key);
+    }).catch(error => {
+        if (!layer.wrDisposed) layer.fire('error', {error});
+    });
 }
 
 function wrLv95FromWgs84(lat, lon) {
@@ -975,8 +1201,10 @@ function wrRadarColor(dbz) {
     const palette = wrConfig && wrConfig.radarPalette;
     if (!palette || !Number.isFinite(dbz)) return [0, 0, 0, 0];
     const index = Math.max(0, Math.min(palette.colors.length - 1, Math.round(dbz) - palette.dbzMin));
-    const hex = palette.colors[index].slice(1);
-    return [0, 2, 4, 6].map(offset => parseInt(hex.slice(offset, offset + 2), 16));
+    if (!wrColors) {
+        wrColors = palette.colors.map(hex => [1, 3, 5, 7].map(offset => parseInt(hex.slice(offset, offset + 2), 16)));
+    }
+    return wrColors[index];
 }
 
 function wrMeteoswissColor(value) {
@@ -996,79 +1224,51 @@ function wrMeteoswissLatitude(row, height, south, north) {
 }
 
 async function wrBuildMeteoswissImage(frame, layer, cacheKey) {
+    const Module = await wrGetH5Module();
+    if (layer.wrDisposed) return;
+    const controller = layer.wrController;
+    const timer = setTimeout(() => controller.abort(), 15000);
+    let bytes;
     try {
-        const Module = await wrGetH5Module();
-        const response = await fetch(frame.url, { cache: 'force-cache' });
+        const response = await fetch(frame.url, {cache:wrRetries.has(cacheKey) ? 'reload' : 'default', signal:controller.signal});
         if (!response.ok) throw new Error('HTTP ' + response.status);
-        const bytes = new Uint8Array(await response.arrayBuffer());
-        const filename = '/tmp/' + String(cacheKey).replace(/[^a-zA-Z0-9_.-]/g, '_') + '.h5';
-        Module.FS.writeFile(filename, bytes);
-
-        const file = new h5wasm.File(filename, 'r');
-        const dataset = file.get('dataset1/data1/data');
-        const values = dataset.value;
-        const shape = dataset.shape;
-        const srcHeight = Number(shape[0]);
-        const srcWidth = Number(shape[1]);
-
-        const bounds = frame.bounds || [[43.619, 2.68942], [49.3744, 12.4623]];
-        const south = Number(bounds[0][0]);
-        const west = Number(bounds[0][1]);
-        const north = Number(bounds[1][0]);
-        const east = Number(bounds[1][1]);
-
-        const canvas = document.createElement('canvas');
-        canvas.width = srcWidth;
-        canvas.height = srcHeight;
-        const ctx = canvas.getContext('2d');
-        const image = ctx.createImageData(srcWidth, srcHeight);
-        const rgba = image.data;
-
-        // MeteoSwiss-Raster: LV95, 1 km, E=2255000..2965000, N=840000..1480000.
-        // Für Leaflet wird es in ein geographisch rechteckiges WGS84-Bild umgerechnet.
-        const srcMinE = 2255000;
-        const srcMaxN = 1480000;
-        const scale = 1000;
-
-        for (let y = 0; y < srcHeight; y++) {
-            const lat = wrMeteoswissLatitude(y, srcHeight, south, north);
-            for (let x = 0; x < srcWidth; x++) {
-                const lon = west + ((x + 0.5) / srcWidth) * (east - west);
-                const lv = wrLv95FromWgs84(lat, lon);
-                const sx = Math.floor((lv[0] - srcMinE) / scale);
-                const sy = Math.floor((srcMaxN - lv[1]) / scale);
-                const out = (y * srcWidth + x) * 4;
-
-                if (sx < 0 || sx >= srcWidth || sy < 0 || sy >= srcHeight) continue;
-                const value = Number(values[sy * srcWidth + sx]);
-                const color = wrMeteoswissColor(value);
-                rgba[out] = color[0];
-                rgba[out + 1] = color[1];
-                rgba[out + 2] = color[2];
-                rgba[out + 3] = color[3];
-            }
-        }
-
-        ctx.putImageData(image, 0, 0);
-        file.close();
-        try { Module.FS.unlink(filename); } catch (e) {}
-
-        const blob = await new Promise(function(resolve, reject) {
-            canvas.toBlob(function(result) {
-                if (result) resolve(result); else reject(new Error('PNG-Erzeugung fehlgeschlagen'));
-            }, 'image/png');
-        });
-        const objectUrl = URL.createObjectURL(blob);
-        wrRadarObjectUrlCache[cacheKey] = objectUrl;
-        wrTileDebugStats.source = 'Neu geladen (HDF5 → PNG)';
-        wrUpdateTileDebug();
-        layer.setUrl(objectUrl);
-    } catch (e) {
-        wrTileDebugStats.errors++;
-        wrTileDebugStats.complete = true;
-        wrUpdateTileDebug();
-        console.error('MeteoSwiss Radar konnte nicht geladen werden:', e);
+        bytes = new Uint8Array(await response.arrayBuffer());
+    } finally {
+        clearTimeout(timer);
     }
+    if (layer.wrDisposed) return;
+    const filename = '/tmp/rzc-' + frame.time + '.h5';
+    const canvas = document.createElement('canvas');
+    let file;
+    try {
+        Module.FS.writeFile(filename, bytes);
+        file = new h5wasm.File(filename, 'r');
+        const dataset = file.get('dataset1/data1/data');
+        const [height, width] = dataset.shape;
+        if (width !== 710 || height !== 640) throw new Error('Unerwartetes RZC-Raster');
+        const values = dataset.value;
+        const indices = wrProjectionIndices(frame.bounds, width, height);
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        const image = ctx.createImageData(width, height);
+        for (let i = 0; i < indices.length; i++) {
+            const value = values[indices[i]];
+            if (value > 0 && Number.isFinite(value)) image.data.set(wrMeteoswissColor(value), i * 4);
+        }
+        ctx.putImageData(image, 0, 0);
+    } finally {
+        try { if (file) file.close(); }
+        finally { try { Module.FS.unlink(filename); } catch (e) {} }
+    }
+    const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
+    canvas.width = canvas.height = 0;
+    if (layer.wrDisposed) return;
+    if (!blob) throw new Error('PNG-Erzeugung fehlgeschlagen');
+    const objectUrl = URL.createObjectURL(blob);
+    wrRadarObjectUrlCache[cacheKey] = objectUrl;
+    layer.wrRealImage = true;
+    layer.setUrl(objectUrl);
 }
 
 function wrBuildRadarLayer(frame) {
@@ -1080,17 +1280,11 @@ function wrBuildRadarLayer(frame) {
     if (wrRadarPayload.provider === 'rainviewer') {
         const host = wrRadarPayload.host || '';
         const tileSize = window.devicePixelRatio >= 2 ? 512 : 256;
-        layer = L.tileLayer(
-            host + frame.path + '/' + tileSize + '/{z}/{x}/{y}/2/1_1.png',
-            { tileSize: 256, opacity: 0, maxNativeZoom: 7, maxZoom: 18 }
-        );
+        layer = wrPngLayer(frame, host + frame.path + '/' + tileSize + '/{z}/{x}/{y}/2/1_1.png', 7);
     }
 
     if (wrRadarPayload.provider === 'rainbow') {
-        layer = L.tileLayer(
-            frame.url,
-            { tileSize: 256, opacity: 0, maxNativeZoom: 12, maxZoom: 18 }
-        );
+        layer = wrPngLayer(frame, null, 12);
     }
 
     if (wrRadarPayload.provider === 'meteoswiss') {
@@ -1101,16 +1295,8 @@ function wrBuildRadarLayer(frame) {
             interactive: false,
             crossOrigin: false
         });
-        wrAttachTileDebug(layer, frame, 'image');
-        const key = wrRadarCacheKey(frame);
-        if (wrRadarObjectUrlCache[key]) {
-            wrTileDebugStats.source = 'PNG-Cache';
-            wrTileDebugStats.complete = true;
-            wrUpdateTileDebug();
-            layer.setUrl(wrRadarObjectUrlCache[key]);
-        } else {
-            wrBuildMeteoswissImage(frame, layer, key);
-        }
+        wrAttachTileDebug(layer, frame, 'image', cacheKey);
+        wrQueueImage(frame, layer, cacheKey);
         return layer;
     }
 
@@ -1128,7 +1314,7 @@ function wrRadarCacheKey(frame) {
     }
 
     if (wrRadarPayload.provider === 'rainbow') {
-        return 'rainbow|' + String(frame.time || '') + '|' + String(frame.url || '');
+        return 'rainbow|' + String(frame.snapshot) + '|' + String(frame.offset);
     }
 
     if (wrRadarPayload.provider === 'meteoswiss') {
@@ -1139,72 +1325,45 @@ function wrRadarCacheKey(frame) {
 }
 
 function wrPruneRadarLayerCache(validKeys) {
-    for (const key in wrRadarLayerCache) {
-        if (Object.prototype.hasOwnProperty.call(wrRadarLayerCache, key) && (!validKeys[key] || wrRadarLayerCache[key].wrLoadError)) {
-            try { wrMap.removeLayer(wrRadarLayerCache[key]); } catch(e) {}
-            if (wrRadarLayer === wrRadarLayerCache[key]) {
-                wrRadarLayer = null;
-            }
-            delete wrRadarLayerCache[key];
-            if (wrRadarObjectUrlCache[key]) {
-                try { URL.revokeObjectURL(wrRadarObjectUrlCache[key]); } catch(e) {}
-                delete wrRadarObjectUrlCache[key];
-            }
-            delete wrRadarLoadedAtCache[key];
-        }
+    for (const [key, layer] of Object.entries(wrRadarLayerCache)) {
+        if (!validKeys[key] || layer.wrLoadError) wrDisposeLayer(key, layer);
     }
+    for (const key of wrRetries.keys()) if (!validKeys[key]) wrRetries.delete(key);
+    if (wrLastImage && wrLastImage.layer.wrDisposed) wrLastImage = null;
 }
 
 function wrShowFrame(index) {
     if (!wrMap || !wrFrames.length) return;
-
     index = wrWrapFrameIndex(index);
     const frame = wrFrames[index];
-    const cacheKey = wrRadarCacheKey(frame);
+    const key = wrRadarCacheKey(frame);
     const slider = document.getElementById('wr-frame-slider');
-
-    if (wrRadarLayer && wrRadarLayer !== wrRadarLayerCache[cacheKey]) {
-        try { wrRadarLayer.setOpacity(0); } catch(e) {}
+    const previous = wrRadarLayer;
+    if (previous && previous !== wrRadarLayerCache[key]) {
+        if (previous.wrController) {
+            if (previous.wrLoading) wrDisposeLayer(previous.wrKey, previous);
+        } else {
+            // Vom Kartenereignis abmelden. Bereits geladene PNGs bleiben im Bildcache.
+            wrDisposeLayer(previous.wrKey, previous);
+        }
     }
-
-    let layer = wrRadarLayerCache[cacheKey] || null;
-
-    // Nur dann als Cache-Treffer anzeigen, wenn wirklich auf einen anderen,
-    // bereits vorhandenen Frame-Layer gewechselt wird.
-    //
-    // Beim ersten Öffnen wird der Initial-Frame aus WR_INITIAL aufgebaut und
-    // unmittelbar danach nochmals RefreshRadar ausgelöst. Dabei wird derselbe
-    // bereits sichtbare Layer erneut ausgewählt. Das ist kein echter
-    // Frame-Wechsel aus dem Cache und darf die laufenden Tile-Zähler nicht
-    // mit "(Cache)" überschreiben.
-    const isDifferentCachedLayer = layer && layer !== wrRadarLayer;
-    if (isDifferentCachedLayer && wrConfig && wrConfig.showTileDebug) {
-        const frameLabel = frame.time ? new Date(Number(frame.time) * 1000).toLocaleTimeString() : '-';
-        wrTileDebugStats = {
-            frame: frameLabel + ' (Cache)',
-            provider: wrRadarPayload && wrRadarPayload.provider ? wrRadarPayload.provider : '-',
-            source: 'JavaScript-Layer-Cache',
-            loadedAt: wrRadarLoadedAtCache[cacheKey] || '-',
-            started: 0,
-            loaded: 0,
-            errors: 0,
-            complete: true
-        };
-        wrUpdateTileDebug();
-    }
+    let layer = wrRadarLayerCache[key];
     if (!layer) {
         layer = wrBuildRadarLayer(frame);
         if (!layer) return;
-        wrRadarLayerCache[cacheKey] = layer;
-        layer.addTo(wrMap);
+        layer.wrKey = key;
+        wrRadarLayerCache[key] = layer;
     }
-
-    layer.setOpacity(0.5);
     wrRadarLayer = layer;
     wrFrameIndex = index;
-
+    if (!wrMap.hasLayer(layer)) layer.addTo(wrMap);
+    if (!layer.wrController) layer.setOpacity(0.5);
+    else if (!layer.wrLoading && !layer.wrLoadError) wrKeepImage(layer, frame);
+    if (layer.wrLoadError) wrRetry(layer, frame, key);
+    wrTileDebugStats = layer.wrStats;
+    wrUpdateTileDebug();
     if (slider) slider.value = String(index);
-    wrSetText('wr-frame-time', layer.wrLoadError ? 'Radartiles nicht erreichbar (API/Schlüssel/Limit prüfen)' : wrFrameTime(frame));
+    wrShowStatus(layer, frame);
 }
 
 function wrPlayAnimation() {
@@ -1212,7 +1371,7 @@ function wrPlayAnimation() {
     wrSetPlayState(true);
 
     function step() {
-        wrShowFrame(wrFrameIndex + 1);
+        if (!wrRadarLayer || !wrRadarLayer.wrLoading) wrShowFrame(wrFrameIndex + 1);
         wrAnimationTimer = setTimeout(step, WR_ANIMATION_DELAY_MS);
     }
 
@@ -1228,20 +1387,8 @@ function wrToggleAnimation() {
 }
 
 function wrClearRadarLayers() {
-    for (const key in wrRadarLayerCache) {
-        if (Object.prototype.hasOwnProperty.call(wrRadarLayerCache, key)) {
-            try { wrMap.removeLayer(wrRadarLayerCache[key]); } catch(e) {}
-        }
-    }
-    wrRadarLayerCache = {};
-    for (const key in wrRadarObjectUrlCache) {
-        if (Object.prototype.hasOwnProperty.call(wrRadarObjectUrlCache, key)) {
-            try { URL.revokeObjectURL(wrRadarObjectUrlCache[key]); } catch(e) {}
-        }
-    }
-    wrRadarObjectUrlCache = {};
-    wrRadarLoadedAtCache = {};
-    wrRadarLayer = null;
+    wrPruneRadarLayerCache({});
+    wrImages.clear();
 }
 
 function wrSetupControls() {
@@ -1344,10 +1491,25 @@ function wrRenderLegend(legend) {
         providerSelect.addEventListener('change', function() {
             const selectedProvider = providerSelect.value;
             if (selectedProvider === currentProvider) return;
+            const wasPlaying = wrAnimationTimer !== null;
             providerSelect.disabled = true;
             wrStopAnimation();
             wrStopRadarRefreshTimer();
-            requestAction('SetRadarProvider', selectedProvider);
+            const timeout = setTimeout(recover, 10000);
+            function recover() {
+                clearTimeout(timeout);
+                if (!providerSelect.isConnected || !providerSelect.disabled) return;
+                providerSelect.disabled = false;
+                providerSelect.value = currentProvider;
+                wrStartRadarRefreshTimer();
+                if (wasPlaying && document.visibilityState === 'visible') wrPlayAnimation();
+                wrSetText('wr-frame-time', 'Anbieterwechsel fehlgeschlagen');
+            }
+            try {
+                const result = requestAction('SetRadarProvider', selectedProvider);
+                if (result === false) recover();
+                else Promise.resolve(result).catch(recover);
+            } catch (e) { recover(); }
         });
         box.appendChild(providerSelect);
     }
@@ -1435,6 +1597,12 @@ function wrInitMap(config) {
 
 function wrRenderRadar(payload) {
     if (!payload || !wrMap) return;
+    wrMetadataFailed = !Array.isArray(payload.frames) || !payload.frames.length;
+    if (wrMetadataFailed && wrRadarPayload && wrRadarPayload.provider === payload.provider && wrFrames.length) {
+        if (wrRadarLayer) wrShowStatus(wrRadarLayer, wrFrames[wrFrameIndex]);
+        return;
+    }
+    wrRetries.clear();
 
     // Bei einer laufenden Animation den Zustand über das Radar-Update hinweg erhalten.
     const wasPlaying = wrAnimationTimer !== null;
@@ -1501,6 +1669,10 @@ function wrRenderRadar(payload) {
 
 function wrHandlePayload(payload) {
     if (!payload || !payload.type) return;
+    if (payload.type === 'tile') {
+        wrReceiveTile(payload.data);
+        return;
+    }
     wrData = payload;
     if (payload.data && payload.data.config) {
         wrConfig = payload.data.config;
@@ -1566,6 +1738,7 @@ function wrStopRadarRefreshTimer(){
 }
 function wrHandleRadarVisibilityChange(){
     if(document.visibilityState==='visible'){
+        wrPump();
         requestAction('RefreshRadar',true);
         wrStartRadarRefreshTimer();
     }else{
@@ -1697,6 +1870,11 @@ wrPlaceControlsOnPhone();
 // einmal aktuelle Radar-Metadaten anfordern. Danach läuft der normale Rhythmus.
 wrLastRadarRequestAt = 0;
 
+setInterval(() => {
+    if (document.visibilityState === 'visible' && wrRadarLayer && wrFrames.length) {
+        wrShowStatus(wrRadarLayer, wrFrames[wrFrameIndex]);
+    }
+}, 30000);
 document.addEventListener('visibilitychange', wrHandleRadarVisibilityChange);
 window.addEventListener('pagehide', function() {
     wrStopRadarRefreshTimer();
@@ -2036,12 +2214,34 @@ HTML;
             return '';
         }
 
-        return (string) ($payload['provider'] ?? '') . '|' .
+        return hash('sha256', (string) ($payload['provider'] ?? '') . '|' .
             (string) ($latest['time'] ?? '') . '|' .
-            (string) ($latest['url'] ?? ($latest['path'] ?? ''));
+            json_encode($latest));
     }
 
     private function BuildRadarPayload(): array
+    {
+        $lock = 'RGR.Metadata.' . $this->InstanceID;
+        if (!IPS_SemaphoreEnter($lock, 5000)) {
+            return ['provider' => $this->ReadPropertyString('RadarProvider'), 'frames' => [], 'error' => 'Aktualisierung läuft'];
+        }
+        try {
+            $provider = $this->ReadPropertyString('RadarProvider');
+            $cached = json_decode($this->GetBuffer('RadarMetadata'), true);
+            if (($cached['provider'] ?? '') === $provider && ($cached['updatedAt'] ?? 0) > time() - 30) {
+                return $cached;
+            }
+            $payload = $this->FetchRadarPayload();
+            if (!empty($payload['frames']) && $provider === $this->ReadPropertyString('RadarProvider')) {
+                $this->SetBuffer('RadarMetadata', json_encode($payload, JSON_THROW_ON_ERROR));
+            }
+            return $payload;
+        } finally {
+            IPS_SemaphoreLeave($lock);
+        }
+    }
+
+    private function FetchRadarPayload(): array
     {
         $provider = $this->ReadPropertyString('RadarProvider');
         if ($provider === 'rainbow') {
@@ -2074,9 +2274,17 @@ HTML;
             ];
         }
 
+        $frames = [];
+        foreach ($data['radar']['past'] as $frame) {
+            if (is_int($frame['time'] ?? null) && $frame['time'] > 0 &&
+                is_string($frame['path'] ?? null) && str_starts_with($frame['path'], '/')) {
+                $frames[$frame['time']] = ['time' => $frame['time'], 'path' => $frame['path']];
+            }
+        }
+        ksort($frames, SORT_NUMERIC);
         $this->SendDebug(
             'BuildRainviewerPayload',
-            'RainViewer Frames geladen: ' . count($data['radar']['past']) .
+            'RainViewer Frames geladen: ' . count($frames) .
             ', Host=' . (string) $data['host'],
             0
         );
@@ -2084,7 +2292,7 @@ HTML;
         return [
             'provider' => 'rainviewer',
             'host' => (string) $data['host'],
-            'frames' => array_values($data['radar']['past']),
+            'frames' => array_values($frames),
             'updatedAt' => time()
         ];
     }
@@ -2095,8 +2303,7 @@ HTML;
         $itemDate = '';
         $now = time();
 
-        // Ein vorhandenes Tages-Item kann zunächst nur andere Produkte enthalten.
-        // Erst bei nutzbaren RZC-Frames abbrechen, sonst den Vortag prüfen.
+        // Bei UTC-Tageswechsel mit dem Vortag auf zwei Stunden ergänzen.
         for ($daysBack = 0; $daysBack <= 2; $daysBack++) {
             $date = gmdate('Ymd', $now - ($daysBack * 86400));
             $url = 'https://data.geo.admin.ch/api/stac/v1/collections/' .
@@ -2115,10 +2322,13 @@ HTML;
             if (!is_array($candidate) || !isset($candidate['assets']) || !is_array($candidate['assets'])) {
                 continue;
             }
-            $frames = $this->ParseMeteoswissFrames($candidate['assets']);
+            foreach ($this->ParseMeteoswissFrames($candidate['assets']) as $frame) {
+                $frames[$frame['time']] = $frame;
+            }
             if ($frames !== []) {
-                $itemDate = $date;
-                break;
+                if ($itemDate === '') $itemDate = $date;
+                // Frühere Tage können ausserhalb des Zeitfensters nichts mehr beitragen.
+                if (max(array_keys($frames)) - 7200 >= strtotime($date . ' UTC')) break;
             }
         }
 
@@ -2135,10 +2345,8 @@ HTML;
             return ((int) $a['time']) <=> ((int) $b['time']);
         });
 
-        // Für die Animation nur die letzten 12 Bilder (= rund 55 Minuten) übertragen.
-        if (count($frames) > 12) {
-            $frames = array_slice($frames, -12);
-        }
+        $cutoff = $frames[count($frames) - 1]['time'] - 7200;
+        $frames = array_slice(array_filter($frames, static fn(array $f): bool => $f['time'] >= $cutoff), -25);
 
         $latestFrameTime = '-';
         if (!empty($frames)) {
@@ -2174,9 +2382,10 @@ HTML;
             }
 
             $year = 2000 + (int) $match[1];
-            $dayOfYear = max(1, (int) $match[2]);
-            $hour = min(23, (int) $match[3]);
-            $minute = min(59, (int) $match[4]);
+            $dayOfYear = (int) $match[2];
+            $hour = (int) $match[3];
+            $minute = (int) $match[4];
+            if ($hour > 23 || $minute > 59 || $dayOfYear < 1 || $dayOfYear > 365 + (int) checkdate(2, 29, $year)) continue;
             $base = gmmktime(0, 0, 0, 1, 1, $year);
             $timestamp = $base + (($dayOfYear - 1) * 86400) + ($hour * 3600) + ($minute * 60);
 
@@ -2195,7 +2404,6 @@ HTML;
     {
         $apiKey = trim($this->ReadPropertyString('RainbowApiKey'));
         $layer = 'precip';
-        $color = 8; // Fertige Universal-Blue-PNGs: keine CORS-/Canvas-Lesefreigabe erforderlich.
 
         if ($apiKey === '') {
             $this->SendDebug(
@@ -2247,20 +2455,20 @@ HTML;
             $frameSnapshot = $snapshot + $step;
             $frames[] = [
                 'time' => $frameSnapshot,
-                'url' => $this->BuildRainbowTileUrl($layer, $frameSnapshot, 0, $color, $apiKey)
+                'snapshot' => $frameSnapshot, 'offset' => 0
             ];
         }
 
         foreach ($forecastSteps as $step) {
             $frames[] = [
                 'time' => $snapshot + $step,
-                'url' => $this->BuildRainbowTileUrl($layer, $snapshot, $step, $color, $apiKey)
+                'snapshot' => $snapshot, 'offset' => $step
             ];
         }
 
         $this->SendDebug(
             'BuildRainbowPayload',
-            'Rainbow Snapshot=' . $snapshot . ', Layer=' . $layer . ', Color=' . $color .
+            'Rainbow Snapshot=' . $snapshot . ', Layer=' . $layer . ', Color=8' .
             ', Zukunft=' . $forecastHours . ' h, Frames=' . count($frames),
             0
         );
@@ -2271,6 +2479,72 @@ HTML;
             'frames' => $frames,
             'updatedAt' => time()
         ];
+    }
+
+    // Nur freigegebene Frames der aktuellen Instanz bedienen. Der Browser liefert keine URL.
+    private function SendRainbowTile(string $value): void
+    {
+        $request = json_decode($value, true);
+        if (!is_array($request) || !is_string($request['id'] ?? null) ||
+            !preg_match('/^[a-z0-9-]{1,64}$/D', $request['id'])) {
+            return;
+        }
+        try {
+            $result = $this->GetRainbowTile($request);
+        } catch (Throwable $e) {
+            $result = ['status' => 502];
+        }
+        $this->SendVisualizationMessage('tile', ['id' => $request['id']] + $result);
+    }
+
+    private function GetRainbowTile(array $request): array
+    {
+        $key = trim($this->ReadPropertyString('RainbowApiKey'));
+        if ($key === '' || $this->ReadPropertyString('RadarProvider') !== 'rainbow') {
+            return ['status' => 403];
+        }
+        foreach (['snapshot', 'offset', 'z', 'x', 'y'] as $field) {
+            if (!is_int($request[$field] ?? null) || $request[$field] < 0) return ['status' => 400];
+        }
+        $zoom = $request['z'];
+        if ($zoom > 12 || max($request['x'], $request['y']) >= (1 << $zoom)) return ['status' => 400];
+        $metadata = json_decode($this->GetBuffer('RadarMetadata'), true);
+        $allowed = false;
+        foreach ($metadata['frames'] ?? [] as $frame) {
+            if (($frame['snapshot'] ?? null) === $request['snapshot'] && $frame['offset'] === $request['offset']) {
+                $allowed = true;
+                break;
+            }
+        }
+        if (!$allowed || ($metadata['updatedAt'] ?? 0) < time() - 1200) return ['status' => 409];
+
+        $url = strtr($this->BuildRainbowTileUrl('precip', $request['snapshot'], $request['offset'], 8, $key),
+            ['{z}' => (string) $zoom, '{x}' => (string) $request['x'], '{y}' => (string) $request['y']]);
+        $hash = hash('sha256', $url);
+        // Feste Anzahl flüchtiger Cacheplätze, auch nach vielen Kartenbewegungen.
+        $slot = 'PNG.' . substr($hash, 0, 2);
+        $lock = 'RGR.' . $this->InstanceID . '.' . $slot;
+        if (!IPS_SemaphoreEnter($lock, 3000)) return ['status' => 503];
+        try {
+            $cached = json_decode($this->GetBuffer($slot), true);
+            if (($cached['hash'] ?? '') === $hash && $cached['expires'] > time()) {
+                return ['status' => 200, 'png' => $cached['png']];
+            }
+            if ((int) $this->GetBuffer('RainbowPause') > time()) return ['status' => 429];
+            $response = $this->HttpGetResult($url, [], 10);
+            if ($response['status'] === 429) $this->SetBuffer('RainbowPause', (string) (time() + 60));
+            if ($response['error']) return ['status' => 502];
+            if ($response['status'] !== 200) return ['status' => $response['status'] ?: 502];
+            $body = $response['body'];
+            if (!str_starts_with($body, "\x89PNG\r\n\x1a\n") || !@getimagesizefromstring($body)) return ['status' => 502];
+            $png = base64_encode($body);
+            if (strlen($png) < 240000) {
+                $this->SetBuffer($slot, json_encode(['hash' => $hash, 'expires' => time() + 900, 'png' => $png], JSON_UNESCAPED_SLASHES));
+            }
+            return ['status' => 200, 'png' => $png];
+        } finally {
+            IPS_SemaphoreLeave($lock);
+        }
     }
 
     private function BuildRainbowTileUrl(string $layer, int $snapshot, int $forecastTime, int|string $color, string $apiKey): string
@@ -2501,6 +2775,7 @@ HTML;
             'http' => [
                 'timeout' => $timeout,
                 'ignore_errors' => true,
+                'follow_location' => 0,
                 'header' => implode("\r\n", array_merge(['User-Agent: IP-Symcon Wetterradar HTML-SDK'], $headers))
             ]
         ]);

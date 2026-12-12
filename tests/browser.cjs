@@ -4,7 +4,7 @@ const {readFileSync} = require('node:fs');
 (async () => {
     const source = readFileSync(process.argv[2] || '/tmp/regenradar-test.js', 'utf8');
     const functions = source.slice(source.indexOf('function wrRadarColor('), source.indexOf('// Leaflet imageOverlay'));
-    const tileFunctions = source.slice(source.indexOf('function wrBuildRadarLayer('), source.indexOf('function wrRadarCacheKey('));
+    const tileFunctions = source.slice(source.indexOf('const wrPending'), source.indexOf('function wrAttachTileDebug(')) + source.slice(source.indexOf('function wrBuildRadarLayer('), source.indexOf('function wrRadarCacheKey('));
     const legendFunctions = source.slice(source.indexOf('function wrEscapeHtml('), source.indexOf('function wrRenderWeather('));
     const payloadFunction = source.slice(source.indexOf('function wrHandlePayload('), source.indexOf('function handleMessage('))
         .replace('window.location.reload();', 'testReloadCount++;'); // Observe a navigation request without destroying the test page.
@@ -19,7 +19,7 @@ ${payloadFunction}
 const wrRadarPayload={provider:'rainbow'};
 function wrRadarCacheKey(){return 'test';} function wrAttachTileDebug(layer){return layer;}
 let testReloadCount=0;
-let wrData, wrBaseLayer, removed=0, refreshes=0, actions=[], failAction=false;
+let wrAnimationTimer=null, wrColors=null, wrData, wrBaseLayer, removed=0, refreshes=0, actions=[], failAction=false;
 const initialCenter={lat:47.3,lng:8.5};
 function makeMap() {return {getCenter:()=>initialCenter,getZoom:()=>15,remove:()=>removed++,setView:(center,zoom)=>{
  if(center.lat!==initialCenter.lat || center.lng!==initialCenter.lng || zoom!==15)throw Error('Map position lost');
@@ -30,7 +30,12 @@ function wrStartRadarRefreshTimer() { refreshes++; }
 function wrClearRadarLayers() {} function wrSetTileDebugVisible() {}
 function wrInitMap() {wrMap=makeMap();} function wrRenderWeather() {} function wrRenderRadar() {}
 function wrSetText(id,text) {document.getElementById(id).textContent=text;}
-function requestAction(ident,value) {if(failAction)throw Error('Test transport failure');actions.push([ident,value]);}
+function requestAction(ident,value) {if(ident==='RainbowTile'){
+ const req=JSON.parse(value);
+ if(req.snapshot!==123 || req.offset!==0 || req.z!==0)throw Error('Invalid tile request');
+ wrHandlePayload({type:'tile',data:{id:req.id,status:200,png:input.toDataURL().split(',')[1]}});
+ return;
+}if(failAction)throw Error('Test transport failure');actions.push([ident,value]);}
 function testProviders() {
  const legend={type:'entries',provider:'RainViewer',title:'Universal Blue',entries:[],note:'Approximate'};
  wrRenderLegend(legend);
@@ -48,7 +53,7 @@ function testProviders() {
 const input=document.createElement('canvas');input.width=3;input.height=1;
 const ctx=input.getContext('2d'), pixels=ctx.createImageData(3,1);
 pixels.data.set([193,0,0,255,193,0,0,255,0,0,0,0]);ctx.putImageData(pixels,0,0);
-const layer=wrBuildRadarLayer({time:1,url:input.toDataURL()});layer._tileZoom=0;
+const layer=wrBuildRadarLayer({time:123,snapshot:123,offset:0});layer._tileZoom=0;
 layer.createTile({x:0,y:0,z:0},(error,tile)=>{
  try {
   if(error)throw error;
