@@ -2,7 +2,8 @@
 // Run with PHP CLI; these host doubles do not replace an IP-Symcon integration test.
 class IPSModuleStrict
 {
-    private array $buffers = [];
+    public array $buffers = [];
+    protected function GetBufferList() { return array_keys($this->buffers); }
     protected function GetBuffer($name) { return $this->buffers[$name] ?? ''; }
     protected function SetBuffer($name, $value) { $this->buffers[$name] = $value; return true; }
     public int $InstanceID = 12345;
@@ -57,6 +58,8 @@ for ($i = 0; $i < 2; $i++) {
 }
 $form = json_decode($module->GetConfigurationForm(), true, 512, JSON_THROW_ON_ERROR);
 check(count($form['elements']) > 0, 'Configuration form missing');
+$buttons = array_values(array_filter($form['actions'], static fn(array $item): bool => $item['type'] === 'Button'));
+check(count($buttons) === 1 && $buttons[0]['onClick'] === 'echo RGR_CheckRainbowConnection($id);', 'Only the Rainbow diagnostic needs a manual action');
 try { $module->RequestAction('SetRadarProvider', 'invalid'); throw new RuntimeException('Invalid provider accepted'); }
 catch (Exception $e) { check(str_contains($e->getMessage(), 'Ungültiger Radar-Provider'), 'Unexpected provider error'); }
 $method = new ReflectionMethod(Regenradar::class, 'BuildRainbowTileUrl');
@@ -237,3 +240,25 @@ foreach ([65,66] as $x) {
     check(end($proxy->messages)['data']['status'] === 429, 'Observe server cooldown');
 }
 echo "PASS Rainbow server-side tiles, cache, scope, cooldown and key isolation\n";
+
+$budget = new RainbowDiagnosticFixture();
+$budget->Create();
+$budget->properties['RadarProvider'] = 'rainbow';
+$budget->properties['RainbowApiKey'] = 'TEST_KEY';
+$budget->buffers = ['PNG.00' => str_repeat('x', 220000), 'PNG.ff' => 'old', 'unrelated' => 'keep'];
+$budget->responses = [['status'=>200, 'error'=>0, 'body'=>'{"snapshot":1792957800}']];
+$budget->ApplyChanges();
+check($budget->buffers['PNG.00'] === '' && $budget->buffers['PNG.ff'] === '' && $budget->buffers['unrelated'] === 'keep', 'Clear legacy PNGs only');
+$small = str_pad($png, 2900, 'x');
+$budget->responses = array_fill(0, 128, ['status'=>200, 'error'=>0, 'body'=>$small]);
+for ($x = 0; $x < 128; $x++) {
+    $budget->RequestAction('RainbowTile', json_encode(['x'=>$x] + $tile));
+    check(end($budget->messages)['data']['status'] === 200, 'Tile delivery under cache pressure');
+    check(array_sum(array_map('strlen', $budget->buffers)) < 100000, 'Total buffer budget exceeded');
+}
+$before = $budget->buffers;
+$large = str_pad($png, 48000, 'x');
+$budget->responses = [['status'=>200, 'error'=>0, 'body'=>$large]];
+$budget->RequestAction('RainbowTile', json_encode(['y'=>63] + $tile));
+check(end($budget->messages)['data']['png'] === base64_encode($large) && $before === $budget->buffers, 'Large images must bypass cache intact');
+echo "PASS legacy cleanup, 128 tiles, large PNG bypass, buffer bytes: " . array_sum(array_map('strlen', $budget->buffers)) . PHP_EOL;

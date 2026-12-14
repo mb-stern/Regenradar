@@ -44,6 +44,10 @@ class Regenradar extends IPSModuleStrict
                 : 1
         );
 
+        // Auch die bis zu 256 alten PNG.xx-Puffer beim Modulupdate leeren.
+        foreach ($this->GetBufferList() as $name) {
+            if (str_starts_with($name, 'PNG.')) $this->SetBuffer($name, '');
+        }
         $this->SetBuffer('RadarMetadata', '');
         // Bisher enthielt die Signatur unter Umständen die vollständige Tile-URL.
         $this->WriteAttributeString('LastRadarFrameSignature', '');
@@ -220,18 +224,8 @@ class Regenradar extends IPSModuleStrict
             'actions' => [
                 [
                     'type' => 'Button',
-                    'caption' => 'Radar jetzt aktualisieren',
-                    'onClick' => 'RGR_UpdateRadar($id);',
-                ],
-                [
-                    'type' => 'Button',
                     'caption' => 'Rainbow-Verbindung prüfen',
                     'onClick' => 'echo RGR_CheckRainbowConnection($id);',
-                ],
-                [
-                    'type' => 'Button',
-                    'caption' => 'HTML neu laden',
-                    'onClick' => 'IPS_RequestAction($id, "ReloadHtml", true);',
                 ],
                 [
                     'type'  => 'RowLayout',
@@ -2233,7 +2227,8 @@ HTML;
             }
             $payload = $this->FetchRadarPayload();
             if (!empty($payload['frames']) && $provider === $this->ReadPropertyString('RadarProvider')) {
-                $this->SetBuffer('RadarMetadata', json_encode($payload, JSON_THROW_ON_ERROR));
+                $json = json_encode($payload, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES);
+                $this->SetBuffer('RadarMetadata', strlen($json) <= 32768 ? $json : '');
             }
             return $payload;
         } finally {
@@ -2521,8 +2516,8 @@ HTML;
         $url = strtr($this->BuildRainbowTileUrl('precip', $request['snapshot'], $request['offset'], 8, $key),
             ['{z}' => (string) $zoom, '{x}' => (string) $request['x'], '{y}' => (string) $request['y']]);
         $hash = hash('sha256', $url);
-        // Feste Anzahl flüchtiger Cacheplätze, auch nach vielen Kartenbewegungen.
-        $slot = 'PNG.' . substr($hash, 0, 2);
+        // 16 Plätze à 4 KiB inklusive JSON. Grössere PNGs nur an die Kachel weitergeben.
+        $slot = 'PNG.' . $hash[0];
         $lock = 'RGR.' . $this->InstanceID . '.' . $slot;
         if (!IPS_SemaphoreEnter($lock, 3000)) return ['status' => 503];
         try {
@@ -2538,9 +2533,8 @@ HTML;
             $body = $response['body'];
             if (!str_starts_with($body, "\x89PNG\r\n\x1a\n") || !@getimagesizefromstring($body)) return ['status' => 502];
             $png = base64_encode($body);
-            if (strlen($png) < 240000) {
-                $this->SetBuffer($slot, json_encode(['hash' => $hash, 'expires' => time() + 900, 'png' => $png], JSON_UNESCAPED_SLASHES));
-            }
+            $entry = json_encode(['hash' => $hash, 'expires' => time() + 900, 'png' => $png], JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
+            if (strlen($entry) <= 4096) $this->SetBuffer($slot, $entry);
             return ['status' => 200, 'png' => $png];
         } finally {
             IPS_SemaphoreLeave($lock);
