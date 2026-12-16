@@ -160,8 +160,11 @@ Feedback, Verbesserungsvorschläge und Pull Requests sind jederzeit willkommen.
 
 ## Versionen
 
-**Version 1.6 (12.12.2026)**
-* Sicherer Rainbow-Abruf, kontrolliertes Nachladen und zwei Stunden MeteoSwiss-Historie.
+**Version 1.7 (16.12.2026)**
+* MeteoSwiss zeigt zwei Stunden Radarhistorie. Fehlende Bilder werden automatisch nachgeladen.
+* Der Rainbow-Schlüssel bleibt auf dem Server. Der Bildpuffer ist auf 64 KiB begrenzt.
+
+**Version 1.6 (15.11.2026)**
 * Schmalere Legende mit mm/h direkt am Wert, ohne dBZ und Zusatzüberschrift.
 * Teilweise fehlende Radarbilder und MeteoSwiss-Tageswechsel korrigiert.
 
