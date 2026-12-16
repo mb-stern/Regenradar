@@ -2,6 +2,10 @@
 // Run with PHP CLI; these host doubles do not replace an IP-Symcon integration test.
 class IPSModuleStrict
 {
+    public array $buffers = [];
+    protected function GetBufferList() { return array_keys($this->buffers); }
+    protected function GetBuffer($name) { return $this->buffers[$name] ?? ''; }
+    protected function SetBuffer($name, $value) { $this->buffers[$name] = $value; return true; }
     public int $InstanceID = 12345;
     public array $properties = [];
     public array $attributes = [];
@@ -22,6 +26,8 @@ class IPSModuleStrict
     protected function UpdateVisualizationValue($value) { $this->messages[] = json_decode($value, true, 512, JSON_THROW_ON_ERROR); }
     protected function SendDebug(...$args) {}
 }
+function IPS_SemaphoreEnter($name, $timeout) { return true; }
+function IPS_SemaphoreLeave($name) {}
 function IPS_GetInstanceListByModuleID($id) { return []; }
 function IPS_SetProperty($id, $name, $value) {
     global $module;
@@ -52,6 +58,8 @@ for ($i = 0; $i < 2; $i++) {
 }
 $form = json_decode($module->GetConfigurationForm(), true, 512, JSON_THROW_ON_ERROR);
 check(count($form['elements']) > 0, 'Configuration form missing');
+$buttons = array_values(array_filter($form['actions'], static fn(array $item): bool => $item['type'] === 'Button'));
+check(count($buttons) === 1 && $buttons[0]['onClick'] === 'echo RGR_CheckRainbowConnection($id);', 'Only the Rainbow diagnostic needs a manual action');
 try { $module->RequestAction('SetRadarProvider', 'invalid'); throw new RuntimeException('Invalid provider accepted'); }
 catch (Exception $e) { check(str_contains($e->getMessage(), 'Ungültiger Radar-Provider'), 'Unexpected provider error'); }
 $method = new ReflectionMethod(Regenradar::class, 'BuildRainbowTileUrl');
@@ -172,13 +180,13 @@ foreach ([[], ['cpc-test.h5' => ['href' => 'https://example.invalid/cpc.h5']],
     check(str_contains($fixture->requests[1]['url'], '/items/' . gmdate('Ymd', $previousFrame) . '-ch'), 'Second STAC item must use yesterday in UTC');
 }
 $assets = [];
-for ($i = 13; $i >= 0; $i--) $assets += meteoAsset($midnight + $i * 300);
+for ($i = 26; $i >= 0; $i--) $assets += meteoAsset($midnight + $i * 300);
 $fixture = new RainbowDiagnosticFixture();
 $fixture->Create();
 $fixture->responses = [meteoResponse($assets)];
 $payload = $meteoMethod->invoke($fixture);
 check(count($fixture->requests) === 1, 'Current RZC assets must avoid unnecessary fallback requests');
-check(count($payload['frames']) === 12 && $payload['frames'][0]['time'] === $midnight + 600 && $payload['frames'][11]['time'] === $midnight + 3900, 'Keep the latest 12 frames in chronological order');
+check(count($payload['frames']) === 25 && $payload['frames'][0]['time'] === $midnight + 600 && $payload['frames'][24]['time'] === $midnight + 7800, 'Keep the latest 25 frames in chronological order');
 $fixture = new RainbowDiagnosticFixture();
 $fixture->Create();
 $fixture->responses = [meteoResponse([]), meteoResponse([]), meteoResponse([])];
@@ -192,3 +200,65 @@ $fixture->responses = [
 $payload = $meteoMethod->invoke($fixture);
 check(count($fixture->requests) === 3 && count($payload['frames']) === 1, 'Missing current item and empty yesterday must still allow the last supported fallback day');
 echo "PASS MeteoSwiss rollover, missing/unusable RZC assets, UTC day selection, sorting and bounded fallback\n";
+
+$fixture = new RainbowDiagnosticFixture();
+$fixture->Create();
+$yesterday = [];
+for ($i = 1; $i <= 25; $i++) $yesterday += meteoAsset($midnight - $i * 300);
+$fixture->responses = [meteoResponse(meteoAsset($midnight)), meteoResponse($yesterday)];
+$payload = $meteoMethod->invoke($fixture);
+check(array_column($payload['frames'], 'time') === range($midnight - 7200, $midnight, 300), 'Merge 25 frames across UTC midnight');
+echo "PASS exact two-hour history across UTC midnight\n";
+$proxy = new RainbowDiagnosticFixture();
+$proxy->Create();
+$proxy->properties['RadarProvider'] = 'rainbow';
+$proxy->properties['RainbowApiKey'] = 'TEST_KEY_DO_NOT_PRINT';
+$proxy->properties['RainbowForecastHours'] = 4;
+$proxy->responses = [
+    ['status' => 200, 'error' => 0, 'body' => '{"snapshot":1792957800}'],
+    ['status' => 200, 'error' => 0, 'body' => $png]
+];
+$page = $proxy->GetVisualizationTile();
+$proxy->UpdateRadar();
+$frames = end($proxy->messages)['data']['frames'];
+check(count($proxy->requests) === 1 && count($frames) === 37, 'Metadata shared across init and refresh');
+check($frames[0]['snapshot'] === 1792950600 && $frames[36]['offset'] === 14400, 'Rainbow history and forecast');
+$tile = ['id'=>'a-1', 'snapshot'=>1792957800, 'offset'=>0, 'z'=>7, 'x'=>64, 'y'=>64];
+foreach ([['x'=>128], ['z'=>13], ['offset'=>1], ['snapshot'=>123]] as $invalid) {
+    $proxy->RequestAction('RainbowTile', json_encode($invalid + $tile));
+    check(end($proxy->messages)['data']['status'] >= 400, 'Reject tiles outside timeline or grid');
+}
+for ($i = 0; $i < 2; $i++) {
+    $proxy->RequestAction('RainbowTile', json_encode($tile));
+    check(end($proxy->messages)['data']['png'] === base64_encode($png), 'Unchanged native PNG via SDK');
+}
+check(count($proxy->requests) === 2, 'PNG cache missed');
+check(!str_contains($page . json_encode([$proxy->attributes, $proxy->messages, $proxy->debug]), 'TEST_KEY_DO_NOT_PRINT'), 'No key in HTML, messages, attributes or debug');
+$proxy->responses = [['status'=>429, 'error'=>0, 'body'=>'']];
+foreach ([65,66] as $x) {
+    $proxy->RequestAction('RainbowTile', json_encode(['x'=>$x] + $tile));
+    check(end($proxy->messages)['data']['status'] === 429, 'Observe server cooldown');
+}
+echo "PASS Rainbow server-side tiles, cache, scope, cooldown and key isolation\n";
+
+$budget = new RainbowDiagnosticFixture();
+$budget->Create();
+$budget->properties['RadarProvider'] = 'rainbow';
+$budget->properties['RainbowApiKey'] = 'TEST_KEY';
+$budget->buffers = ['PNG.00' => str_repeat('x', 220000), 'PNG.ff' => 'old', 'unrelated' => 'keep'];
+$budget->responses = [['status'=>200, 'error'=>0, 'body'=>'{"snapshot":1792957800}']];
+$budget->ApplyChanges();
+check($budget->buffers['PNG.00'] === '' && $budget->buffers['PNG.ff'] === '' && $budget->buffers['unrelated'] === 'keep', 'Clear legacy PNGs only');
+$small = str_pad($png, 2900, 'x');
+$budget->responses = array_fill(0, 128, ['status'=>200, 'error'=>0, 'body'=>$small]);
+for ($x = 0; $x < 128; $x++) {
+    $budget->RequestAction('RainbowTile', json_encode(['x'=>$x] + $tile));
+    check(end($budget->messages)['data']['status'] === 200, 'Tile delivery under cache pressure');
+    check(array_sum(array_map('strlen', $budget->buffers)) < 100000, 'Total buffer budget exceeded');
+}
+$before = $budget->buffers;
+$large = str_pad($png, 48000, 'x');
+$budget->responses = [['status'=>200, 'error'=>0, 'body'=>$large]];
+$budget->RequestAction('RainbowTile', json_encode(['y'=>63] + $tile));
+check(end($budget->messages)['data']['png'] === base64_encode($large) && $before === $budget->buffers, 'Large images must bypass cache intact');
+echo "PASS legacy cleanup, 128 tiles, large PNG bypass, buffer bytes: " . array_sum(array_map('strlen', $budget->buffers)) . PHP_EOL;

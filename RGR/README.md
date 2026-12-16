@@ -48,7 +48,7 @@ Kostenlos nutzbar. Keine Vorhersage des Regenradars möglich. Bilder im Abstand 
 
 ### Rainbow
 
-Kostenpflichtig, bis 30000 Tiles pro Monat sind kostenlos. Vorhersage des Regenradars möglich. Es wird ein API-Zugang benötigt. Bilder im Abstand von 10 min.
+Die Anzahl inbegriffener Kacheln hängt vom gewählten Tarif ab. Vorhersage des Regenradars möglich. Es wird ein API-Zugang benötigt. Bilder im Abstand von 10 min.
 
 ### MeteoSwiss
 
@@ -95,9 +95,17 @@ Einstellbar sind
 
 * Radarprovider
 * Aktualisierungsintervall
-* Autoplay (Vorsicht bei kostenpflichtiegen Zugängen wie Rainbow, hat erhöhten Tile-Verschleiss zur Folge.)
+* Autoplay (erhöht die Anzahl der Kachelabrufe, insbesondere bei Rainbow)
 * Tile-Debug
-* Rainbow-Layer
+* Rainbow-API-Schlüssel und Vorhersagedauer
+
+Die Instanz speichert Radarmetadaten für 30 Sekunden zwischen. Bei fehlenden Bildern erfolgen bis zu drei Wiederholungen nach 5, 15 und 60 Sekunden. Bei einem Anfragelimit pausiert der Abruf mindestens eine Minute.
+
+RainViewer lädt höchstens 90 Radarkacheln pro Minute und Ansicht. Bei grossen Karten kann die Animation während des ersten Durchlaufs warten. Mehrere Geräte mit derselben IP teilen sich dieses lokale Limit nicht.
+
+Rainbow liefert seine PNGs über den HTML-SDK-Kanal von Symcon. Der API-Schlüssel bleibt auf dem Server. Die statische Kachelvorschau ohne aktive SDK-Verbindung kann deshalb keine Rainbow-Bilder laden.
+
+Die Zeitangabe warnt bei MeteoSchweiz nach 15 Minuten und bei den übrigen Anbietern nach 25 Minuten vor alten Daten. Für Rainbow zählt der Snapshot, auch wenn gerade eine Prognose angezeigt wird.
 
 ### Darstellung
 
@@ -113,11 +121,11 @@ Alle drei Provider verwenden die offizielle Universal-Blue-Intensitätsskala. Di
 
 Kartenzoom ist bis 18 möglich. RainViewer liefert native Radardetails bis Zoom 7, Rainbow bis Zoom 12, MeteoSchweiz ein 1-km-Raster. Darüber werden die vorhandenen Daten nur vergrößert.
 
-RainViewer zeigt etwa zwei Stunden Vergangenheit ohne Vorschau. Rainbow zeigt zwei Stunden Vergangenheit und je nach Einstellung bis vier Stunden Vorschau (Standard eine Stunde). MeteoSchweiz zeigt die letzten zwölf Messbilder ohne Vorschau.
+RainViewer zeigt etwa zwei Stunden Vergangenheit ohne Vorschau. Rainbow zeigt zwei Stunden Vergangenheit und je nach Einstellung bis vier Stunden Vorschau (Standard eine Stunde). MeteoSchweiz zeigt bis zu 25 Messbilder aus zwei Stunden, auch über Mitternacht UTC hinweg. Es gibt keine Vorschau.
 
 ## Bedienung
 
-Den Radarprovider direkt im Auswahlfeld über der Farbskala wechseln. Die Kachel behält dabei Kartenausschnitt und Zoom bei. Für Rainbow muss ein API-Schlüssel in der Modulkonfiguration hinterlegt sein.
+Den Radarprovider direkt im Auswahlfeld über der Farbskala wechseln. Beim Wechsel lädt Symcon die Kachel neu. Für Rainbow muss ein API-Schlüssel in der Modulkonfiguration hinterlegt sein.
 
 Die Visualisierung bietet
 
@@ -151,6 +159,10 @@ Feedback, Verbesserungsvorschläge und Pull Requests sind jederzeit willkommen.
 ---
 
 ## Versionen
+
+**Version 1.7 (16.12.2026)**
+* MeteoSwiss zeigt zwei Stunden Radarhistorie. Fehlende Bilder werden automatisch nachgeladen.
+* Der Rainbow-Schlüssel bleibt auf dem Server. Der Bildpuffer ist auf 64 KiB begrenzt.
 
 **Version 1.6 (15.11.2026)**
 * Schmalere Legende mit mm/h direkt am Wert, ohne dBZ und Zusatzüberschrift.
