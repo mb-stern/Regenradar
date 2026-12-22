@@ -53,11 +53,16 @@ class Regenradar extends IPSModuleStrict
             if (str_starts_with($name, 'PNG.')) $this->SetBuffer($name, '');
         }
         $this->SetBuffer('RadarMetadata', '');
+        $this->SetBuffer('RainbowPause', '');
+        $this->SetBuffer('RainbowErrorSnapshot', '');
+        $this->SetBuffer('RainbowErrorBilder', '');
+        if (!$this->ReadPropertyBoolean('EnableRainbowNowcast')) $this->SetBuffer('RainbowErrorStandort', '');
         // Bisher enthielt die Signatur unter Umständen die vollständige Tile-URL.
         $this->WriteAttributeString('LastRadarFrameSignature', '');
         // Wetter- und Forecast-Variablen überwachen: bei VM_UPDATE sofort nur die Wetterdaten neu senden.
         $this->RefreshWeatherWatchRegistrations();
         $this->ConfigureNowcast();
+        $this->UpdateFormField('RainbowUsageInfo', 'caption', $this->RainbowUsageLabel());
 
         // Bei jeder Konfigurationsänderung das komplette HTML neu laden,
         // damit Kartenstil, Provider, Zoom, API-Key usw. sofort übernommen werden.
@@ -121,7 +126,6 @@ class Regenradar extends IPSModuleStrict
 
     public function GetConfigurationForm(): string
     {
-        $usage = $this->RainbowUsage();
         $form = [
             'elements' => [
                 [
@@ -191,10 +195,7 @@ class Regenradar extends IPSModuleStrict
                             ],
                         ],
                         ['type' => 'CheckBox', 'name' => 'EnableRainbowNowcast', 'caption' => 'Rainbow-Standortprognose und Variablen aktivieren (auch bei geschlossener Kachel)'],
-                        ['type' => 'Label', 'caption' => sprintf(
-                            'Rainbow-Abrufe dieser Instanz im Monat %s · Bilder %d · Standort %d · Snapshots %d',
-                            $usage['month'], $usage['tiles'], $usage['nowcasts'], $usage['snapshots']
-                        )],
+                        ['type' => 'Label', 'name' => 'RainbowUsageInfo', 'caption' => $this->RainbowUsageLabel()],
                         ['type' => 'NumberSpinner', 'name' => 'RadarRefreshSeconds', 'caption' => 'Radar-Abrufintervall (Sekunden, höchstens Providerintervall)', 'minimum' => 60],
                         ['type' => 'CheckBox', 'name' => 'EnableAutoplay', 'caption' => 'Autoplay aktivieren'],
                         ['type' => 'CheckBox', 'name' => 'ShowTileDebug', 'caption' => 'Tile-Debug im HTML anzeigen'],
@@ -224,11 +225,6 @@ class Regenradar extends IPSModuleStrict
                 ],
             ],
             'actions' => [
-                [
-                    'type' => 'Button',
-                    'caption' => 'Rainbow-Verbindung prüfen',
-                    'onClick' => 'echo RGR_CheckRainbowConnection($id);',
-                ],
                 [
                     'type'  => 'RowLayout',
                     'items' => [
@@ -827,6 +823,7 @@ function wrShowForecastTooltip(entry, f) {
 
 let wrLastImage = null;
 let wrMetadataFailed = false;
+let wrMetadataError = '';
 
 function wrFrameTime(frame) {
     if (!frame || !frame.time) return 'Keine Radarframes';
@@ -850,7 +847,9 @@ function wrKeepImage(layer, frame) {
 function wrShowStatus(layer, frame) {
     const fallback = wrLastImage && !wrLastImage.layer.wrDisposed ? ' · ' + wrFrameTime(wrLastImage.frame) : '';
     let label = wrFrameTime(frame);
-    if (layer.wrLoadError) label = (layer.wrController ? 'Radarbild nicht erreichbar' : 'Radartiles nicht erreichbar') + fallback;
+    if (wrMetadataError) label = wrMetadataError;
+    else if (layer.wrErrorMessage) label = layer.wrErrorMessage;
+    else if (layer.wrLoadError) label = (layer.wrController ? 'Radarbild nicht erreichbar' : 'Radartiles nicht erreichbar') + fallback;
     else if (layer.wrLoading && wrRadarPayload.provider === 'meteoswiss') label = 'Lädt…' + fallback;
     else if (layer.wrLoading && wrPauseUntil > Date.now()) label = 'Anfragelimit · Pause';
     else if (layer.wrLoading && wrRequests.length >= 90 && wrJobs.length) label = 'Lädt… · ' + label;
@@ -963,7 +962,11 @@ async function wrFetchTile(job) {
             wrPauseUntil = Date.now() + 60000;
             if (wrRadarLayer && !job.disposed) wrShowStatus(wrRadarLayer, frame);
         }
-        if (response.status !== 200) throw new Error('HTTP ' + response.status);
+        if (response.status !== 200) {
+            const error = new Error('HTTP ' + response.status);
+            if (!url) error.rainbowMessage = response.message;
+            throw error;
+        }
         const src = url ? await response.blob() : 'data:image/png;base64,' + response.png;
         if (!job.disposed) {
             wrImages.set(key, src);
@@ -1100,7 +1103,7 @@ function wrAttachTileDebug(layer, frame, layerType, cacheKey) {
         layer.on('error', () => { stats.errors++; complete(true); });
         return layer;
     }
-    const failedTiles = new Set();
+    const failedTiles = new Map();
     const tileKey = event => event && event.coords
         ? [event.coords.z, event.coords.x, event.coords.y].join('/') : 'unknown';
     layer.on('tileloadstart', () => {
@@ -1110,14 +1113,18 @@ function wrAttachTileDebug(layer, frame, layerType, cacheKey) {
         display();
     });
     function clearFailure(event) {
-        failedTiles.delete(tileKey(event));
+        if (failedTiles.delete(tileKey(event))) updateFailure();
+    }
+    function updateFailure() {
         layer.wrLoadError = failedTiles.size > 0;
+        layer.wrErrorMessage = Array.from(failedTiles.values()).find(Boolean) || '';
+        if (wrRadarLayer === layer && !layer.wrDisposed) wrShowStatus(layer, frame);
     }
     layer.on('tileload', event => { clearFailure(event); stats.loaded++; display(); });
     layer.on('tileunload', clearFailure);
     layer.on('tileerror', event => {
-        failedTiles.add(tileKey(event));
-        layer.wrLoadError = true;
+        failedTiles.set(tileKey(event), event.error?.rainbowMessage);
+        updateFailure();
         stats.errors++;
         display();
     });
@@ -1628,6 +1635,7 @@ function wrInitMap(config) {
 function wrRenderRadar(payload) {
     if (!payload || !wrMap) return;
     wrMetadataFailed = !Array.isArray(payload.frames) || !payload.frames.length;
+    wrMetadataError = wrMetadataFailed && payload.provider === 'rainbow' ? payload.error || '' : '';
     if (wrMetadataFailed && wrRadarPayload && wrRadarPayload.provider === payload.provider && wrFrames.length) {
         if (wrRadarLayer) wrShowStatus(wrRadarLayer, wrFrames[wrFrameIndex]);
         return;
@@ -1937,6 +1945,45 @@ HTML;
         ];
     }
 
+    private function RainbowUsageLabel(): string
+    {
+        $usage = $this->RainbowUsage();
+        $lines = [sprintf(
+            'Rainbow-Abrufe dieser Instanz im Monat %s · Bilder %d · Standort %d · Snapshots %d',
+            $usage['month'], $usage['tiles'], $usage['nowcasts'], $usage['snapshots']
+        )];
+        if (trim($this->ReadPropertyString('RainbowApiKey')) === '') {
+            if ($this->ReadPropertyString('RadarProvider') === 'rainbow' || $this->ReadPropertyBoolean('EnableRainbowNowcast')) {
+                $lines[] = 'Rainbow: API-Schlüssel fehlt';
+            }
+            return implode("\n", $lines);
+        }
+        foreach (['Snapshot', 'Bilder', 'Standort'] as $source) {
+            $message = $this->GetBuffer('RainbowError' . $source);
+            if ($message !== '') $lines[] = $source . ': ' . $message;
+        }
+        return implode("\n", $lines);
+    }
+
+    private function RainbowAccessError(string $source, array $response): string
+    {
+        // Nur eigene Texte an die Visualisierung senden, niemals die API-Antwort.
+        $message = match ($response['status']) {
+            401 => 'Rainbow: API-Schlüssel ungültig',
+            403 => 'Rainbow: Zugriff verweigert – Tarif prüfen',
+            429 => str_contains(strtolower($response['body']), 'quota_exceeded')
+                ? 'Rainbow: Monatskontingent erschöpft'
+                : 'Rainbow: Anfragelimit erreicht',
+            default => ''
+        };
+        $name = 'RainbowError' . $source;
+        if ($this->GetBuffer($name) !== $message) {
+            $this->SetBuffer($name, $message);
+            $this->UpdateFormField('RainbowUsageInfo', 'caption', $this->RainbowUsageLabel());
+        }
+        return $message;
+    }
+
     private function CountRainbowRequest(string $type): void
     {
         $lock = 'RGR.Usage.' . $this->InstanceID;
@@ -2023,13 +2070,13 @@ HTML;
             );
             if (!$this->ReadPropertyBoolean('EnableRainbowNowcast')) return;
             $status = $response['status'];
+            $accessError = $this->RainbowAccessError('Standort', $response);
             $data = json_decode($response['body'], true);
             $rows = $status === 200 && !$response['error'] ? $this->ForecastRows($data['forecast'] ?? null, $now) : [];
             if (!$rows) {
                 $cache = [
                     'source' => $source,
-                    'error' => match ($status) {
-                        429 => 'Rainbow-Anfragelimit erreicht',
+                    'error' => $accessError ?: match ($status) {
                         200 => 'Prognosedaten unvollständig',
                         0 => 'Rainbow nicht erreichbar',
                         default => 'Prognose nicht verfügbar (HTTP ' . $status . ')'
@@ -2656,7 +2703,7 @@ HTML;
 
         $this->CountRainbowRequest('snapshots');
         $snapshotUrl = 'https://api.rainbow.ai/tiles/v1/snapshot?layer=' . rawurlencode($layer);
-        $json = $this->HttpGet(
+        $response = $this->HttpGetResult(
             $snapshotUrl,
             [
                 'Ocp-Apim-Subscription-Key: ' . $apiKey,
@@ -2665,7 +2712,8 @@ HTML;
             ],
             10
         );
-        $data = json_decode($json, true);
+        $accessError = $this->RainbowAccessError('Snapshot', $response);
+        $data = !$response['error'] && $response['status'] === 200 ? json_decode($response['body'], true) : null;
         $snapshot = (is_array($data) && isset($data['snapshot'])) ? (int) $data['snapshot'] : 0;
 
         if ($snapshot <= 0) {
@@ -2678,7 +2726,7 @@ HTML;
             return [
                 'provider' => 'rainbow',
                 'frames' => [],
-                'error' => 'Rainbow Snapshot ungültig'
+                'error' => $accessError ?: 'Rainbow Snapshot ungültig'
             ];
         }
 
@@ -2767,10 +2815,14 @@ HTML;
             if (($cached['hash'] ?? '') === $hash && $cached['expires'] > time()) {
                 return ['status' => 200, 'png' => $cached['png']];
             }
-            if ((int) $this->GetBuffer('RainbowPause') > time()) return ['status' => 429];
+            if ((int) $this->GetBuffer('RainbowPause') > time()) {
+                return ['status' => 429, 'message' => $this->GetBuffer('RainbowErrorBilder')];
+            }
             $this->CountRainbowRequest('tiles');
             $response = $this->HttpGetResult($url, [], 10);
+            $accessError = $this->RainbowAccessError('Bilder', $response);
             if ($response['status'] === 429) $this->SetBuffer('RainbowPause', (string) (time() + 60));
+            if ($accessError !== '') return ['status' => $response['status'], 'message' => $accessError];
             if ($response['error']) return ['status' => 502];
             if ($response['status'] !== 200) return ['status' => $response['status'] ?: 502];
             $body = $response['body'];

@@ -88,6 +88,8 @@ Die [Global-Prognose](https://doc.rainbow.ai/switch-to-global/) deckt bis zu vie
 | `PrecipMax`, `PrecipAmount` | Höchste Intensität in mm/h und aufsummierte Menge in mm im verbleibenden Prognosezeitraum |
 | `ForecastUpdated`, `ForecastUntil` | Letzter erfolgreicher Abruf und Ende der verfügbaren Prognose |
 
+Bei abgelehntem API-Schlüssel, fehlender Berechtigung oder erreichtem Limit erscheint der Hinweis automatisch unter **Radar** und beim betroffenen Abruf in der Kachel oder im Prognosestatus. Rainbow meldet ein verbrauchtes Monatskontingent über `quota_exceeded`.
+
 Der Abschnitt **Radar** zeigt beim Öffnen die Abrufe dieser Instanz im aktuellen Kalendermonat. Auch fehlgeschlagene HTTP-Versuche zählen, Cachetreffer dagegen nicht. Der Zähler trennt Kartenbilder, Standortprognosen und kostenlose Snapshots. Die verbindliche Abrechnung richtet sich nach dem [Rainbow-Tarif](https://developer.rainbow.ai/#pricing).
 
 ## Voraussetzungen

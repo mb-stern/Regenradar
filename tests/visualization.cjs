@@ -77,7 +77,20 @@ assert.ok(statusMessages.at(-1).includes('nicht erreichbar'), 'Failed tile set m
 tileEvents.tileload({coords:{z:7,x:65,y:44}});tileEvents.load();
 assert.equal(tileLayer.wrLoadError, false);
 assert.equal(statusMessages.at(-1), '20:50:00', 'Successful retry clears the error');
-console.log('PASS tile failure visibility and recovery');
+const coords = {z:7,x:65,y:44};
+tileEvents.tileerror({coords, error:{rainbowMessage:'Rainbow: Monatskontingent erschöpft'}});
+tileEvents.tileload({coords:{...coords,x:66}});
+tileEvents.load();
+assert.match(statusMessages.at(-1), /Monatskontingent/);
+tileEvents.tileload({coords});
+tileEvents.load();
+assert.equal(statusMessages.at(-1),'20:50:00');
+context.wrRenderRadar({provider:'rainbow',frames:[],error:'Rainbow: API-Schlüssel ungültig'});
+assert.match(statusMessages.at(-1), /ungültig/);
+context.wrRenderRadar({provider:'rainbow',frames:[{time:1}],snapshot:1});
+tileEvents.load();
+assert.equal(statusMessages.at(-1),'20:50:00');
+console.log('PASS tile failure visibility, Rainbow errors and recovery');
 
 // A success on another tile or later viewport must not clear an unresolved failure.
 tileEvents.tileload({coords:{z:7,x:64,y:44}});

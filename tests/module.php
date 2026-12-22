@@ -6,6 +6,8 @@ class IPSModuleStrict
     protected function GetBufferList() { return array_keys($this->buffers); }
     protected function GetBuffer($name) { return $this->buffers[$name] ?? ''; }
     protected function SetBuffer($name, $value) { $this->buffers[$name] = $value; return true; }
+    protected function UpdateFormField($name, $field, $value) { $this->formUpdates[$name][$field] = $value; }
+    public array $formUpdates = [];
     public array $timers = [];
     public array $values = [];
     protected function RegisterTimer($id, $ms, $script) { $this->timers[$id] = $ms; }
@@ -72,7 +74,8 @@ $form = json_decode($module->GetConfigurationForm(), true, 512, JSON_THROW_ON_ER
 check(count($form['elements']) > 0, 'Configuration form missing');
 check(!str_contains(json_encode($form), '"name":"Theme"'), 'Theme follows Symcon automatically');
 $buttons = array_values(array_filter($form['actions'], static fn(array $item): bool => $item['type'] === 'Button'));
-check(count($buttons) === 1 && $buttons[0]['onClick'] === 'echo RGR_CheckRainbowConnection($id);', 'Only the Rainbow diagnostic needs a manual action');
+check(!$buttons, 'No manual connection button');
+check(str_contains(json_encode($form, JSON_UNESCAPED_UNICODE), 'API-Schlüssel fehlt'), 'Missing key shown automatically');
 try { $module->RequestAction('SetRadarProvider', 'invalid'); throw new RuntimeException('Invalid provider accepted'); }
 catch (Exception $e) { check(str_contains($e->getMessage(), 'Ungültiger Radar-Provider'), 'Unexpected provider error'); }
 $method = new ReflectionMethod(Regenradar::class, 'BuildRainbowTileUrl');
@@ -328,9 +331,10 @@ foreach ([0=>300,3600=>900,7200=>1800] as $offset=>$delay) {
 }
 $cache['next'] = 0;
 $point->buffers['PointForecast'] = json_encode($cache);
-$point->responses = [['status'=>429,'error'=>0,'body'=>'']];
+$point->responses = [['status'=>429,'error'=>0,'body'=>'{"code":"quota_exceeded"}']];
 $point->UpdateNowcast();
 $point->UpdateNowcast();
+check(str_contains($point->values['ForecastStatus'], 'Monatskontingent'), 'Report exhausted quota for point forecasts');
 check(!$point->values['ForecastValid'] && $point->values['RainStart'] === $now+600 && count($point->requests) === 2, 'Cooldown without false dry data');
 check(json_decode($point->attributes['RainbowUsage'],true)['nowcasts'] === 2, 'Count nowcast requests');
 $point->attributes['RainbowUsage'] = '{"month":"2000-01","nowcasts":7}';
@@ -341,3 +345,33 @@ $point->ApplyChanges();
 $point->UpdateNowcast();
 check(!$point->timers['RainbowNowcast'] && !$point->values['ForecastValid'] && $point->values['ForecastStatus'] === 'Deaktiviert', 'Disable without deleting variables');
 echo "PASS Global, optional nowcast, schedule, rain, snow, missing data, usage and cooldown\n";
+
+$automatic = new RainbowDiagnosticFixture();
+$automatic->Create();
+$automatic->properties['RadarProvider'] = 'rainbow';
+$automatic->properties['RainbowApiKey'] = 'TEST_KEY_DO_NOT_PRINT';
+foreach ([[401, 'ungültig'], [403, 'Tarif'], [429, 'Anfragelimit'], [429, 'Monatskontingent']] as [$code, $expected]) {
+    $body = $expected === 'Monatskontingent' ? '{"code":"quota_exceeded"}' : 'PRIVATE_RESPONSE';
+    $automatic->responses = [['status'=>$code, 'error'=>0, 'body'=>$body]];
+    $automatic->UpdateRadar();
+    check(str_contains(end($automatic->messages)['data']['error'], $expected), 'Automatic snapshot error');
+    check(str_contains($automatic->formUpdates['RainbowUsageInfo']['caption'], $expected), 'Automatic configuration hint');
+}
+$automatic->responses = [
+    ['status'=>200,'error'=>0,'body'=>'{"snapshot":1792957800}'],
+    ['status'=>429,'error'=>0,'body'=>'{"detail":{"code":"quota_exceeded"}}'],
+    ['status'=>200,'error'=>0,'body'=>$png]
+];
+$automatic->UpdateRadar();
+check(!str_contains($automatic->formUpdates['RainbowUsageInfo']['caption'], 'Monatskontingent'), 'Clear recovered snapshot error');
+foreach ([1,2] as $attempt) {
+    $automatic->RequestAction('RainbowTile', json_encode($tile));
+    check(str_contains(end($automatic->messages)['data']['message'], 'Monatskontingent'), 'Tile error survives cooldown');
+}
+$automatic->buffers['RainbowPause'] = '';
+$automatic->RequestAction('RainbowTile', json_encode($tile));
+check(!str_contains($automatic->formUpdates['RainbowUsageInfo']['caption'], 'Monatskontingent'), 'Clear recovered tile error');
+check(count($automatic->requests) === 7, 'No extra diagnostic request');
+$public = json_encode([$automatic->messages, $automatic->formUpdates, $automatic->debug]);
+check(!str_contains($public, 'PRIVATE_RESPONSE') && !str_contains($public, 'TEST_KEY_DO_NOT_PRINT'), 'Error messages must not leak secrets');
+echo "PASS automatic Rainbow access, quota, form updates and recovery\n";
