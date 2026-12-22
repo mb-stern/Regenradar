@@ -63,10 +63,10 @@ Standardmässig wird die Standortprognose im Hintergrund nicht abgerufen.
 Das Radar wird
 
 * beim Öffnen der Visualisierung sofort aktualisiert,
-* anschließend im konfigurierten Aktualisierungsintervall,
+* anschliessend alle 60 Sekunden für alle drei Anbieter,
 * ausschließlich solange die Visualisierung geöffnet bzw. sichtbar ist.
 
-Dadurch entstehen keine regelmäßigen Radarabrufe, wenn die Visualisierung nicht verwendet wird.
+Die [Rainbow-Snapshot-Abfrage](https://doc.rainbow.ai/) ist kostenlos. Neu abgerufene Kartenbilder zählen zum Kontingent. Die optionale Standortprognose hat einen eigenen Zeitplan.
 
 ---
 
@@ -116,7 +116,6 @@ oder
 Einstellbar sind
 
 * Radarprovider
-* Aktualisierungsintervall
 * Autoplay (erhöht die Anzahl der Kachelabrufe, insbesondere bei Rainbow)
 * Tile-Debug
 * Rainbow-API-Schlüssel und Vorhersagedauer

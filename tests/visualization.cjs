@@ -191,3 +191,26 @@ console.log('PASS RainViewer rolling limit and bounded retry schedule');
     assert.ok(layer.wrLoadError && layer.wrRetryTimer,'Broken HDF5 frame must be retried');
     console.log('PASS damaged HDF5, placeholder, cleanup and retry');
 })().catch(error=>{console.error(error); process.exitCode=1;});
+
+const ticks = [];
+const timer = vm.createContext({
+    document: {visibilityState:'visible'}, wrRadarRefreshTimer:null,
+    window: {setInterval(fn,ms) { ticks.push({fn,ms}); return ticks.length; }},
+    clearInterval(id) { ticks[id-1].cancelled = true; },
+    requestAction(...args) { calls.push(args); }
+});
+vm.runInContext(extract('const WR_RADAR_REFRESH_MS', 'function wrHandleRadarVisibilityChange('), timer);
+timer.wrStartRadarRefreshTimer();
+timer.wrStartRadarRefreshTimer();
+assert.ok(ticks[0].cancelled);
+assert.equal(ticks[1].ms,60000);
+ticks[1].fn();
+assert.deepEqual(calls.at(-1),['RefreshRadar',true]);
+const beforeHidden = calls.length;
+timer.document.visibilityState='hidden';
+ticks[1].fn();
+timer.wrStartRadarRefreshTimer();
+assert.equal(calls.length,beforeHidden);
+assert.ok(ticks[1].cancelled);
+assert.equal(ticks.length,2);
+console.log('PASS visible-only 60-second timer without duplicate polling');

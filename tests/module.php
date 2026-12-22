@@ -111,16 +111,13 @@ $last = end($module->messages);
 check($last['type'] === 'reload' && $last['data']['config']['radarProvider'] === 'rainbow', 'Provider switch must send the new configuration');
 echo "PASS provider switch action and updated visualization payload\n";
 
-$configMethod = new ReflectionMethod(Regenradar::class, 'BuildClientConfig');
-foreach (['rainviewer' => 600, 'rainbow' => 600, 'meteoswiss' => 300] as $provider => $cap) {
+check(!isset($module->properties['RadarRefreshSeconds']), 'No configurable radar interval');
+check(!str_contains(json_encode($form), 'RadarRefreshSeconds'), 'No interval field in the form');
+foreach (['rainviewer', 'rainbow', 'meteoswiss'] as $provider) {
     $module->properties['RadarProvider'] = $provider;
-    foreach ([0 => 60, 60 => 60, 120 => 120, 600 => $cap, 3600 => $cap] as $requested => $expected) {
-        $module->properties['RadarRefreshSeconds'] = $requested;
-        $config = $configMethod->invoke($module);
-        check($config['radarRefreshSeconds'] === $expected, 'Refresh interval must respect provider cadence and minimum');
-    }
+    check(!isset($configMethod->invoke($module)['radarRefreshSeconds']), 'Interval is fixed in the visualization');
 }
-echo "PASS provider refresh cadence and configured faster intervals\n";
+echo "PASS fixed radar interval for every provider\n";
 
 class RainbowDiagnosticFixture extends Regenradar
 {

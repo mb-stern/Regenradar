@@ -26,7 +26,6 @@ class Regenradar extends IPSModuleStrict
         $this->RegisterAttributeString('RainbowUsage', '{}');
         $this->RegisterTimer('RainbowNowcast', 0, 'RGR_UpdateNowcast($_IPS["TARGET"]);');
         $this->RegisterPropertyInteger('RainbowForecastHours', 1);
-        $this->RegisterPropertyInteger('RadarRefreshSeconds', 600);
         $this->RegisterPropertyBoolean('EnableAutoplay', false);
         $this->RegisterPropertyBoolean('ShowTileDebug', false);
         $this->RegisterPropertyInteger('Zoom', 7);
@@ -196,7 +195,6 @@ class Regenradar extends IPSModuleStrict
                         ],
                         ['type' => 'CheckBox', 'name' => 'EnableRainbowNowcast', 'caption' => 'Rainbow-Standortprognose und Variablen aktivieren (auch bei geschlossener Kachel)'],
                         ['type' => 'Label', 'name' => 'RainbowUsageInfo', 'caption' => $this->RainbowUsageLabel()],
-                        ['type' => 'NumberSpinner', 'name' => 'RadarRefreshSeconds', 'caption' => 'Radar-Abrufintervall (Sekunden, höchstens Providerintervall)', 'minimum' => 60],
                         ['type' => 'CheckBox', 'name' => 'EnableAutoplay', 'caption' => 'Autoplay aktivieren'],
                         ['type' => 'CheckBox', 'name' => 'ShowTileDebug', 'caption' => 'Tile-Debug im HTML anzeigen'],
                     ],
@@ -1760,16 +1758,13 @@ function handleMessage(message) {
 }
 
 
-function wrGetRadarRefreshMilliseconds() {
-    const seconds=Math.max(60,Number(wrConfig&&wrConfig.radarRefreshSeconds)||600);
-    return seconds*1000;
-}
+const WR_RADAR_REFRESH_MS = 60000;
 function wrStartRadarRefreshTimer(){
     wrStopRadarRefreshTimer();
     if(document.visibilityState!=='visible') return;
     wrRadarRefreshTimer=window.setInterval(function(){
         if(document.visibilityState==='visible'){requestAction('RefreshRadar',true);}
-    },wrGetRadarRefreshMilliseconds());
+    },WR_RADAR_REFRESH_MS);
 }
 function wrStopRadarRefreshTimer(){
     if(wrRadarRefreshTimer!==null){clearInterval(wrRadarRefreshTimer);wrRadarRefreshTimer=null;}
@@ -2302,7 +2297,6 @@ HTML;
             'zoom' => $zoom,
             'radarProvider' => $provider,
             'radarMaxZoom' => $radarMaxZoom,
-            'radarRefreshSeconds' => $this->GetRadarRefreshSeconds(),
             'enableAutoplay' => $this->ReadPropertyBoolean('EnableAutoplay'),
             'showTileDebug' => $this->ReadPropertyBoolean('ShowTileDebug'),
             'legend' => $this->BuildRadarLegendPayload(),
@@ -2311,13 +2305,6 @@ HTML;
             'mapAttribution' => $mapAttribution,
             'mapSubdomains' => $subdomains
         ];
-    }
-
-    private function GetRadarRefreshSeconds(): int
-    {
-        // Ein konfiguriertes 10-Minuten-Intervall darf MeteoSwiss-Frames nicht überspringen.
-        $providerInterval = $this->ReadPropertyString('RadarProvider') === 'meteoswiss' ? 300 : 600;
-        return min($providerInterval, max(60, $this->ReadPropertyInteger('RadarRefreshSeconds')));
     }
 
     private function RefreshWeatherWatchRegistrations(): void
