@@ -30,7 +30,6 @@ class Regenradar extends IPSModuleStrict
         $this->RegisterPropertyBoolean('EnableAutoplay', false);
         $this->RegisterPropertyBoolean('ShowTileDebug', false);
         $this->RegisterPropertyInteger('Zoom', 7);
-        $this->RegisterPropertyString('Theme', 'dark');
         $this->RegisterPropertyString('MapStyle', 'street');
 
         // Gemerkte Variablen, auf deren VM_UPDATE die Wetter-/Forecast-Anzeige sofort aktualisiert wird.
@@ -61,7 +60,7 @@ class Regenradar extends IPSModuleStrict
         $this->ConfigureNowcast();
 
         // Bei jeder Konfigurationsänderung das komplette HTML neu laden,
-        // damit Theme, Kartenstil, Provider, Zoom, API-Key usw. sofort übernommen werden.
+        // damit Kartenstil, Provider, Zoom, API-Key usw. sofort übernommen werden.
         $this->ReloadHtml();
     }
 
@@ -207,15 +206,6 @@ class Regenradar extends IPSModuleStrict
                     'items' => [
                         ['type' => 'Label', 'caption' => 'Zoom bis 18 vergrößert die Karte. Radarauflösung: RainViewer bis Zoom 7, Rainbow bis Zoom 12, MeteoSwiss 1 km.'],
                         ['type' => 'NumberSpinner', 'name' => 'Zoom', 'caption' => 'Start-Zoom', 'minimum' => 1, 'maximum' => 18],
-                        [
-                            'type' => 'Select',
-                            'name' => 'Theme',
-                            'caption' => 'Theme',
-                            'options' => [
-                                ['caption' => 'Dunkel', 'value' => 'dark'],
-                                ['caption' => 'Hell', 'value' => 'light'],
-                            ],
-                        ],
                         [
                             'type' => 'Select',
                             'name' => 'MapStyle',
@@ -1571,14 +1561,50 @@ function wrRenderWeather(payload) {
     wrRenderForecast(payload.forecast || []);
 }
 
+function wrFollowTheme() {
+    const root = document.getElementById('wetterradar-root');
+    if (!root) return;
+
+    // Der Browser löst auch Hexfarben und verschachtelte CSS-Variablen auf.
+    const probe = document.createElement('span');
+    probe.style.cssText = 'display:none;background-color:var(--card-color,transparent);color:var(--content-color,transparent)';
+    root.appendChild(probe);
+    const dark = window.matchMedia('(prefers-color-scheme: dark)');
+
+    function isLight(color) {
+        if (!color.startsWith('rgb')) return null;
+        const channels = color.match(/[0-9.]+/g);
+        if (!channels || channels.length < 3 || Number(channels[3]) === 0) return null;
+        const [r, g, b] = channels.map(Number);
+        return 0.299 * r + 0.587 * g + 0.114 * b >= 128;
+    }
+
+    function update() {
+        const style = getComputedStyle(probe);
+        const background = isLight(style.backgroundColor);
+        const text = isLight(style.color);
+        const light = background ?? (text === null ? !dark.matches : !text);
+        root.classList.toggle('wr-light', light);
+    }
+
+    const observer = new MutationObserver(update);
+    for (const element of [document.documentElement, document.body]) {
+        observer.observe(element, {attributes:true});
+    }
+    observer.observe(document.head, {childList:true, characterData:true, subtree:true, attributes:true});
+    if (dark.addEventListener) dark.addEventListener('change', update);
+    else dark.addListener(update);
+    document.addEventListener('visibilitychange', update);
+    update();
+}
+
 function wrInitMap(config) {
     if (!config || wrMap) return;
 
     wrRenderLegend(config.legend || null);
     wrSetTileDebugVisible();
 
-    const root = document.getElementById('wetterradar-root');
-    if (root) root.classList.toggle('wr-light', config.theme === 'light');
+    wrFollowTheme();
 
     wrMap = L.map('map', {
         zoomControl: true,
@@ -2229,7 +2255,6 @@ HTML;
             'lat' => $lat,
             'lon' => $lon,
             'zoom' => $zoom,
-            'theme' => $this->ReadPropertyString('Theme'),
             'radarProvider' => $provider,
             'radarMaxZoom' => $radarMaxZoom,
             'radarRefreshSeconds' => $this->GetRadarRefreshSeconds(),

@@ -70,6 +70,7 @@ for ($i = 0; $i < 2; $i++) {
 }
 $form = json_decode($module->GetConfigurationForm(), true, 512, JSON_THROW_ON_ERROR);
 check(count($form['elements']) > 0, 'Configuration form missing');
+check(!str_contains(json_encode($form), '"name":"Theme"'), 'Theme follows Symcon automatically');
 $buttons = array_values(array_filter($form['actions'], static fn(array $item): bool => $item['type'] === 'Button'));
 check(count($buttons) === 1 && $buttons[0]['onClick'] === 'echo RGR_CheckRainbowConnection($id);', 'Only the Rainbow diagnostic needs a manual action');
 try { $module->RequestAction('SetRadarProvider', 'invalid'); throw new RuntimeException('Invalid provider accepted'); }

@@ -3,6 +3,7 @@
 const {readFileSync} = require('node:fs');
 (async () => {
     const source = readFileSync(process.argv[2] || '/tmp/regenradar-test.js', 'utf8');
+    const theme = source.slice(source.indexOf('function wrFollowTheme('), source.indexOf('function wrInitMap('));
     const functions = source.slice(source.indexOf('function wrRadarColor('), source.indexOf('// Leaflet imageOverlay'));
     const tileFunctions = source.slice(source.indexOf('const wrPending'), source.indexOf('function wrAttachTileDebug(')) + source.slice(source.indexOf('function wrBuildRadarLayer('), source.indexOf('function wrRadarCacheKey('));
     const legendFunctions = source.slice(source.indexOf('function wrEscapeHtml('), source.indexOf('function wrRenderWeather('));
@@ -10,8 +11,9 @@ const {readFileSync} = require('node:fs');
         .replace('window.location.reload();', 'testReloadCount++;'); // Observe a navigation request without destroying the test page.
     const palette = readFileSync(__dirname + '/../RGR/radar-palette.json', 'utf8');
     const leaflet = readFileSync(process.argv[3] || '/tmp/leaflet.js', 'utf8');
-    const html = `<html><body><pre id="result">PENDING</pre><div id="wr-legend"></div><span id="wr-frame-time"></span><script>${leaflet}</script><script>
+    const html = `<html><body><div id="wetterradar-root"></div><pre id="result">PENDING</pre><div id="wr-legend"></div><span id="wr-frame-time"></span><script>${leaflet}</script><script>
 let wrConfig={radarPalette:${palette},radarProvider:"rainviewer",radarMaxZoom:18};
+${theme}
 ${functions}
 ${tileFunctions}
 ${legendFunctions}
@@ -36,6 +38,32 @@ function requestAction(ident,value) {if(ident==='RainbowTile'){
  wrHandlePayload({type:'tile',data:{id:req.id,status:200,png:input.toDataURL().split(',')[1]}});
  return;
 }if(failAction)throw Error('Test transport failure');actions.push([ident,value]);}
+async function testTheme() {
+ const root=document.getElementById('wetterradar-root');
+ const style=document.documentElement.style;
+ async function check(light) {
+  await Promise.resolve();
+  if(root.classList.contains('wr-light')!==light)throw Error('Wrong theme: '+light);
+ }
+ style.setProperty('--card-color','#fff');
+ wrFollowTheme();
+ await check(true);
+ style.setProperty('--card-color','rgb(32, 40, 48)');
+ await check(false);
+ const sheet=document.createElement('style');
+ document.head.appendChild(sheet);
+ sheet.textContent=':root { --card-color: #fefefe !important }';
+ await check(true);
+ sheet.remove();
+ style.removeProperty('--card-color');
+ document.body.style.setProperty('--content-color','#fff');
+ await check(false);
+ document.body.style.setProperty('--content-color','#111');
+ await check(true);
+ document.body.style.removeProperty('--content-color');
+ await check(!matchMedia('(prefers-color-scheme: dark)').matches);
+ if(actions.length || testReloadCount)throw Error('Theme must not reload the map');
+}
 function testProviders() {
  const legend={type:'entries',provider:'RainViewer',title:'Universal Blue',entries:[],note:'Approximate'};
  wrRenderLegend(legend);
@@ -54,12 +82,13 @@ const input=document.createElement('canvas');input.width=3;input.height=1;
 const ctx=input.getContext('2d'), pixels=ctx.createImageData(3,1);
 pixels.data.set([193,0,0,255,193,0,0,255,0,0,0,0]);ctx.putImageData(pixels,0,0);
 const layer=wrBuildRadarLayer({time:123,snapshot:123,offset:0});layer._tileZoom=0;
-layer.createTile({x:0,y:0,z:0},(error,tile)=>{
+layer.createTile({x:0,y:0,z:0},async (error,tile)=>{
  try {
   if(error)throw error;
   if(!(tile instanceof HTMLImageElement) || tile.crossOrigin!==null)throw Error('Rainbow must use native image tiles without Canvas/CORS');
+  await testTheme();
   testProviders();
-  document.getElementById('result').textContent='PASS real Chromium + Leaflet native Rainbow tiles and provider selection/reload/recovery';
+  document.getElementById('result').textContent='PASS automatic theme switching, real Chromium + Leaflet native Rainbow tiles and provider selection/reload/recovery';
  } catch(e){document.getElementById('result').textContent='FAIL '+e.message;}
 });
 </script></body></html>`;
