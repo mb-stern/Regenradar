@@ -2,6 +2,8 @@
 
 class Regenradar extends IPSModuleStrict
 {
+    private const RAINBOW_LAYER = 'precip-global';
+
     public function Create(): void
     {
         parent::Create();
@@ -20,6 +22,9 @@ class Regenradar extends IPSModuleStrict
 
         $this->RegisterPropertyString('RadarProvider', 'rainviewer');
         $this->RegisterPropertyString('RainbowApiKey', '');
+        $this->RegisterPropertyBoolean('EnableRainbowNowcast', false);
+        $this->RegisterAttributeString('RainbowUsage', '{}');
+        $this->RegisterTimer('RainbowNowcast', 0, 'RGR_UpdateNowcast($_IPS["TARGET"]);');
         $this->RegisterPropertyInteger('RainbowForecastHours', 1);
         $this->RegisterPropertyInteger('RadarRefreshSeconds', 600);
         $this->RegisterPropertyBoolean('EnableAutoplay', false);
@@ -53,6 +58,7 @@ class Regenradar extends IPSModuleStrict
         $this->WriteAttributeString('LastRadarFrameSignature', '');
         // Wetter- und Forecast-Variablen überwachen: bei VM_UPDATE sofort nur die Wetterdaten neu senden.
         $this->RefreshWeatherWatchRegistrations();
+        $this->ConfigureNowcast();
 
         // Bei jeder Konfigurationsänderung das komplette HTML neu laden,
         // damit Theme, Kartenstil, Provider, Zoom, API-Key usw. sofort übernommen werden.
@@ -116,6 +122,7 @@ class Regenradar extends IPSModuleStrict
 
     public function GetConfigurationForm(): string
     {
+        $usage = $this->RainbowUsage();
         $form = [
             'elements' => [
                 [
@@ -184,6 +191,11 @@ class Regenradar extends IPSModuleStrict
                                 ['caption' => '4 Stunden', 'value' => 4],
                             ],
                         ],
+                        ['type' => 'CheckBox', 'name' => 'EnableRainbowNowcast', 'caption' => 'Rainbow-Standortprognose und Variablen aktivieren (auch bei geschlossener Kachel)'],
+                        ['type' => 'Label', 'caption' => sprintf(
+                            'Rainbow-Abrufe dieser Instanz im Monat %s · Bilder %d · Standort %d · Snapshots %d',
+                            $usage['month'], $usage['tiles'], $usage['nowcasts'], $usage['snapshots']
+                        )],
                         ['type' => 'NumberSpinner', 'name' => 'RadarRefreshSeconds', 'caption' => 'Radar-Abrufintervall (Sekunden, höchstens Providerintervall)', 'minimum' => 60],
                         ['type' => 'CheckBox', 'name' => 'EnableAutoplay', 'caption' => 'Autoplay aktivieren'],
                         ['type' => 'CheckBox', 'name' => 'ShowTileDebug', 'caption' => 'Tile-Debug im HTML anzeigen'],
@@ -1891,13 +1903,218 @@ setTimeout(function() {
 HTML;
     }
 
+    // Zählt nur tatsächlich gesendete Anfragen dieser Instanz, ohne Cachetreffer.
+    private function RainbowUsage(): array
+    {
+        $month = date('Y-m');
+        $usage = json_decode($this->ReadAttributeString('RainbowUsage'), true);
+        return ($usage['month'] ?? '') === $month ? $usage : [
+            'month' => $month, 'tiles' => 0, 'snapshots' => 0, 'nowcasts' => 0
+        ];
+    }
+
+    private function CountRainbowRequest(string $type): void
+    {
+        $lock = 'RGR.Usage.' . $this->InstanceID;
+        if (!IPS_SemaphoreEnter($lock, 2000)) return;
+        try {
+            $usage = $this->RainbowUsage();
+            $usage[$type]++;
+            $this->WriteAttributeString('RainbowUsage', json_encode($usage, JSON_THROW_ON_ERROR));
+        } finally {
+            IPS_SemaphoreLeave($lock);
+        }
+    }
+
+    private function ConfigureNowcast(): void
+    {
+        $this->SetTimerInterval('RainbowNowcast', 0);
+        if (!$this->ReadPropertyBoolean('EnableRainbowNowcast')) {
+            $this->SetBuffer('PointForecast', '');
+            if (@$this->GetIDForIdent('ForecastValid')) {
+                $this->SetValue('ForecastValid', false);
+                $this->SetValue('ForecastStatus', 'Deaktiviert');
+            }
+            return;
+        }
+
+        $this->RegisterVariableBoolean('ForecastValid', 'Prognose gültig', '', 10);
+        $this->RegisterVariableString('ForecastStatus', 'Prognosestatus', '', 20);
+        $this->RegisterVariableBoolean('RainNow', 'Regen aktuell', '', 30);
+        $this->RegisterVariableInteger('RainStart', 'Regenbeginn', '~UnixTimestamp', 40);
+        $this->RegisterVariableInteger('RainIn', 'Regen in Minuten', '', 50);
+        $this->RegisterVariableInteger('RainEnd', 'Regenende', '~UnixTimestamp', 60);
+        $this->RegisterVariableInteger('RainDuration', 'Regendauer in Minuten', '', 70);
+        $this->RegisterVariableFloat('PrecipMax', 'Max. Niederschlagsintensität (mm/h)', '', 80);
+        $this->RegisterVariableFloat('PrecipAmount', 'Erwarteter Niederschlag (mm)', '', 90);
+        $this->RegisterVariableString('PrecipType', 'Niederschlagsart', '', 100);
+        $this->RegisterVariableInteger('ForecastUpdated', 'Letzter Prognoseabruf', '~UnixTimestamp', 110);
+        $this->RegisterVariableInteger('ForecastUntil', 'Prognose bis', '~UnixTimestamp', 120);
+        $this->ForecastUnavailable('Warte auf Prognose');
+        $this->SetTimerInterval('RainbowNowcast', 1000);
+    }
+
+    public function UpdateNowcast(): void
+    {
+        if (!$this->ReadPropertyBoolean('EnableRainbowNowcast')) return;
+        $lock = 'RGR.Nowcast.' . $this->InstanceID;
+        if (!IPS_SemaphoreEnter($lock, 1)) return;
+        try {
+            $this->SetTimerInterval('RainbowNowcast', 60000);
+            $this->RefreshPointForecast();
+        } finally {
+            IPS_SemaphoreLeave($lock);
+        }
+    }
+
+    private function ForecastUnavailable(string $reason): void
+    {
+        // Letzte Messwerte erhalten. Ein Fehler ist keine Trockenmeldung.
+        if ($this->GetValue('ForecastValid')) $this->SetValue('ForecastValid', false);
+        if ($this->GetValue('ForecastStatus') !== $reason) $this->SetValue('ForecastStatus', $reason);
+    }
+
+    private function RefreshPointForecast(): void
+    {
+        $key = trim($this->ReadPropertyString('RainbowApiKey'));
+        if ($key === '') {
+            $this->ForecastUnavailable('Rainbow API-Key fehlt');
+            return;
+        }
+        [$lat, $lon] = $this->GetLocation();
+        if (!$this->HasValidCoordinates(['latitude' => $lat, 'longitude' => $lon])) {
+            $this->ForecastUnavailable('Standort fehlt');
+            return;
+        }
+        $point = sprintf('%.6F/%.6F', $lon, $lat);
+        $source = hash('sha256', $point . '|' . $key);
+        $now = time();
+        $cache = json_decode($this->GetBuffer('PointForecast'), true);
+        if (($cache['source'] ?? '') !== $source) $cache = [];
+        if (($cache['next'] ?? 0) <= $now) {
+            $this->CountRainbowRequest('nowcasts');
+            $response = $this->HttpGetResult(
+                'https://api.rainbow.ai/nowcast/v1/' . self::RAINBOW_LAYER . '/' . $point,
+                ['Ocp-Apim-Subscription-Key: ' . $key], 10
+            );
+            if (!$this->ReadPropertyBoolean('EnableRainbowNowcast')) return;
+            $status = $response['status'];
+            $data = json_decode($response['body'], true);
+            $rows = $status === 200 && !$response['error'] ? $this->ForecastRows($data['forecast'] ?? null, $now) : [];
+            if (!$rows) {
+                $cache = [
+                    'source' => $source,
+                    'error' => match ($status) {
+                        429 => 'Rainbow-Anfragelimit erreicht',
+                        200 => 'Prognosedaten unvollständig',
+                        0 => 'Rainbow nicht erreichbar',
+                        default => 'Prognose nicht verfügbar (HTTP ' . $status . ')'
+                    },
+                    'next' => $now + (in_array($status, [401, 403, 429], true) ? 3600 : 300)
+                ];
+            } else {
+                $ongoing = !empty($cache['rows']) && $this->GetValue('RainNow') &&
+                    $this->GetValue('ForecastUntil') > $now && (!$this->GetValue('RainEnd') || $this->GetValue('RainEnd') > $now);
+                $cache = ['source' => $source, 'rows' => $rows, 'first' => $ongoing ? $this->GetValue('RainStart') : 0,
+                    'next' => $this->NextForecastRequest($rows, $now)];
+                $this->SetValue('ForecastUpdated', $now);
+            }
+            $this->SetBuffer('PointForecast', json_encode($cache, JSON_THROW_ON_ERROR));
+        }
+        if (isset($cache['error'])) {
+            $this->ForecastUnavailable($cache['error']);
+            return;
+        }
+        $result = $this->ForecastValues($cache['rows'], $now);
+        if (!$result) {
+            $this->ForecastUnavailable('Prognose abgelaufen');
+            return;
+        }
+        if ($result['RainNow'] && $cache['first'] && $result['RainStart'] === $cache['rows'][0][0]) {
+            $result['RainStart'] = $cache['first'];
+        }
+        foreach ($result as $ident => $value) {
+            if ($this->GetValue($ident) !== $value) $this->SetValue($ident, $value);
+        }
+        if (!$this->GetValue('ForecastValid')) {
+            $this->SetValue('ForecastStatus', 'Aktuell');
+            $this->SetValue('ForecastValid', true);
+        }
+    }
+
+    // Kompakte, lückenlose Minutenreihe. Keine Koordinaten oder Schlüssel im Puffer.
+    private function ForecastRows(mixed $items, int $now): array
+    {
+        if (!is_array($items) || !$items || count($items) > 241) return [];
+        $rows = [];
+        $previous = null;
+        foreach ($items as $item) {
+            $start = $item['timestampBegin'] ?? null;
+            $end = $item['timestampEnd'] ?? null;
+            $rate = $item['precipRate'] ?? null;
+            $type = $item['precipType'] ?? null;
+            if (!is_int($start) || !is_int($end) || $end <= $start || $end > $now + 14460 ||
+                ($previous !== null && $previous !== $start) || !is_numeric($rate) ||
+                !is_finite((float) $rate) || $rate < 0 ||
+                !in_array($type, ['rain', 'mixed', 'snow', 'no_precipitation'], true)) return [];
+            $previous = $end;
+            if ($end > $now) $rows[] = [$start, $end, (float) $rate, $type];
+        }
+        return $rows && $rows[0][0] <= $now ? $rows : [];
+    }
+
+    private function NextForecastRequest(array $rows, int $now): int
+    {
+        $delay = 1800;
+        foreach ($rows as [$start, $end, $rate, $type]) {
+            if ($rate > 0 && $type !== 'no_precipitation') {
+                $delay = $start <= $now + 1800 ? 300 : 900;
+                break;
+            }
+        }
+        return min($now + $delay, $rows[count($rows) - 1][1]);
+    }
+
+    private function ForecastValues(array $rows, int $now): array
+    {
+        $begin = $end = 0;
+        $peak = $amount = 0.0;
+        $kind = 'Kein Niederschlag';
+        $types = ['rain' => 'Regen', 'mixed' => 'Mischregen', 'snow' => 'Schnee'];
+        $until = $rows[count($rows) - 1][1];
+        if ($until <= $now || $rows[0][0] > $now) return [];
+        $run = 0;
+        foreach ($rows as [$from, $to, $rate, $type]) {
+            $wet = $rate > 0 && isset($types[$type]);
+            $rain = $wet && ($type === 'rain' || $type === 'mixed');
+            $run = $rain ? ($run ?: $from) : 0;
+            if ($to <= $now) continue;
+            if ($wet) {
+                if ($kind === 'Kein Niederschlag') $kind = $types[$type];
+                $peak = max($peak, $rate);
+                $amount += $rate * ($to - max($from, $now)) / 3600;
+            }
+            if (!$begin && $rain) $begin = $run;
+            if ($begin && !$end && !$rain) $end = $from;
+        }
+        $active = $begin > 0 && $begin <= $now;
+        return [
+            'RainStart' => $begin, 'RainEnd' => $end,
+            'RainIn' => $begin ? max(0, (int) ceil(($begin - $now) / 60)) : -1,
+            'RainDuration' => $end ? (int) ceil(($end - max($begin, $now)) / 60) : ($begin ? -1 : 0),
+            'PrecipMax' => $peak, 'PrecipAmount' => round($amount, 3),
+            'PrecipType' => $kind, 'ForecastUntil' => $until, 'RainNow' => $active
+        ];
+    }
+
     public function CheckRainbowConnection(): string
     {
         $apiKey = trim($this->ReadPropertyString('RainbowApiKey'));
         if ($apiKey === '') return "Rainbow: API-Key fehlt in der Modulkonfiguration.";
 
+        $this->CountRainbowRequest('snapshots');
         $snapshot = $this->HttpGetResult(
-            'https://api.rainbow.ai/tiles/v1/snapshot?layer=precip',
+            'https://api.rainbow.ai/tiles/v1/snapshot?layer=' . self::RAINBOW_LAYER,
             ['Ocp-Apim-Subscription-Key: ' . $apiKey, 'Cache-Control: no-cache'],
             10
         );
@@ -1919,7 +2136,8 @@ HTML;
         $radians = deg2rad($lat);
         $y = max(0, min(127, (int) floor((1 - log(tan($radians) + 1 / cos($radians)) / M_PI) / 2 * 128)));
         $url = str_replace(['{z}', '{x}', '{y}'], [(string) $zoom, (string) $x, (string) $y],
-            $this->BuildRainbowTileUrl('precip', $timestamp, 0, 8, $apiKey));
+            $this->BuildRainbowTileUrl(self::RAINBOW_LAYER, $timestamp, 0, 8, $apiKey));
+        $this->CountRainbowRequest('tiles');
         $tile = $this->HttpGetResult($url, [], 15);
         $lines[] = $this->DescribeRainbowResponse('Tile (Standort, Zoom 7)', $tile);
         if ($tile['status'] === 200 && $tile['error'] === 0) {
@@ -2398,7 +2616,7 @@ HTML;
     private function BuildRainbowPayload(): array
     {
         $apiKey = trim($this->ReadPropertyString('RainbowApiKey'));
-        $layer = 'precip';
+        $layer = self::RAINBOW_LAYER;
 
         if ($apiKey === '') {
             $this->SendDebug(
@@ -2413,6 +2631,7 @@ HTML;
             ];
         }
 
+        $this->CountRainbowRequest('snapshots');
         $snapshotUrl = 'https://api.rainbow.ai/tiles/v1/snapshot?layer=' . rawurlencode($layer);
         $json = $this->HttpGet(
             $snapshotUrl,
@@ -2513,7 +2732,7 @@ HTML;
         }
         if (!$allowed || ($metadata['updatedAt'] ?? 0) < time() - 1200) return ['status' => 409];
 
-        $url = strtr($this->BuildRainbowTileUrl('precip', $request['snapshot'], $request['offset'], 8, $key),
+        $url = strtr($this->BuildRainbowTileUrl(self::RAINBOW_LAYER, $request['snapshot'], $request['offset'], 8, $key),
             ['{z}' => (string) $zoom, '{x}' => (string) $request['x'], '{y}' => (string) $request['y']]);
         $hash = hash('sha256', $url);
         // 16 Plätze à 4 KiB inklusive JSON. Grössere PNGs nur an die Kachel weitergeben.
@@ -2526,6 +2745,7 @@ HTML;
                 return ['status' => 200, 'png' => $cached['png']];
             }
             if ((int) $this->GetBuffer('RainbowPause') > time()) return ['status' => 429];
+            $this->CountRainbowRequest('tiles');
             $response = $this->HttpGetResult($url, [], 10);
             if ($response['status'] === 429) $this->SetBuffer('RainbowPause', (string) (time() + 60));
             if ($response['error']) return ['status' => 502];

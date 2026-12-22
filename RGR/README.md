@@ -58,7 +58,7 @@ Kostenlos nutzbar. Radarbilder für die Schweiz. Bilder im Abstand von 5 min. Ka
 
 ## Aktualisierung
 
-Das Modul erzeugt **keinen permanenten Hintergrundverkehr**.
+Standardmässig wird die Standortprognose im Hintergrund nicht abgerufen.
 
 Das Radar wird
 
@@ -69,6 +69,26 @@ Das Radar wird
 Dadurch entstehen keine regelmäßigen Radarabrufe, wenn die Visualisierung nicht verwendet wird.
 
 ---
+
+### Optionale Standortprognose
+
+Unter **Radar → Rainbow-Standortprognose und Variablen aktivieren** einschalten. Voraussetzung sind ein gespeicherter Rainbow-Schlüssel und ein Standort aus OpenWeather OneCall oder der Symcon-Standorteinstellung. Die Funktion ist standardmässig aus. Nach dem Einschalten sendet Symcon die Standortkoordinaten auch bei geschlossener Kachel an Rainbow. Die Auswahl des Kartenanbieters bleibt unabhängig davon.
+
+Die [Global-Prognose](https://doc.rainbow.ai/switch-to-global/) deckt bis zu vier Stunden ab. Bei trockenem Ausblick ruft Symcon sie alle 30 Minuten ab, bei späterem Niederschlag alle 15 Minuten und bei Niederschlag innerhalb der nächsten 30 Minuten alle 5 Minuten. Der Countdown wird jede Minute lokal aktualisiert. Bei durchgehendem Betrieb sind das je nach Wetter etwa 1.440 bis 8.640 Standortabrufe in 30 Tagen, zusätzlich zu den Kartenabrufen.
+
+**Für Automationen zuerst `ForecastValid` prüfen.** Bei Fehlern oder nach dem Abschalten bleiben die zuletzt bekannten Werte und ihre Variablen-IDs erhalten. `ForecastStatus` nennt den Zustand. Bei HTTP 429 pausiert der Standortabruf eine Stunde.
+
+| Variable | Bedeutung |
+|---|---|
+| `RainNow` | Regen oder Mischregen laut Prognose für die aktuelle Minute |
+| `RainStart`, `RainEnd` | Erstes zusammenhängendes Regenereignis als Unix-Zeit. 0 bedeutet kein bekannter Zeitpunkt. Bei laufendem Regen zählt der früheste bekannte Beginn. |
+| `RainIn` | Minuten bis zum Regen, 0 bei laufendem Regen, −1 ohne Regen im Zeitraum |
+| `RainDuration` | Verbleibende bzw. erwartete Minuten des ersten Ereignisses, −1 bei offenem Ende, 0 ohne Regen |
+| `PrecipType` | Aktuelle oder nächste Niederschlagsart, einschliesslich Schnee |
+| `PrecipMax`, `PrecipAmount` | Höchste Intensität in mm/h und aufsummierte Menge in mm im verbleibenden Prognosezeitraum |
+| `ForecastUpdated`, `ForecastUntil` | Letzter erfolgreicher Abruf und Ende der verfügbaren Prognose |
+
+Der Abschnitt **Radar** zeigt beim Öffnen die Abrufe dieser Instanz im aktuellen Kalendermonat. Auch fehlgeschlagene HTTP-Versuche zählen, Cachetreffer dagegen nicht. Der Zähler trennt Kartenbilder, Standortprognosen und kostenlose Snapshots. Die verbindliche Abrechnung richtet sich nach dem [Rainbow-Tarif](https://developer.rainbow.ai/#pricing).
 
 ## Voraussetzungen
 
@@ -103,7 +123,7 @@ Die Instanz speichert Radarmetadaten für 30 Sekunden zwischen. Bei fehlenden Bi
 
 RainViewer lädt höchstens 90 Radarkacheln pro Minute und Ansicht. Bei grossen Karten kann die Animation während des ersten Durchlaufs warten. Mehrere Geräte mit derselben IP teilen sich dieses lokale Limit nicht.
 
-Rainbow liefert seine PNGs über den HTML-SDK-Kanal von Symcon. Der API-Schlüssel bleibt auf dem Server. Die statische Kachelvorschau ohne aktive SDK-Verbindung kann deshalb keine Rainbow-Bilder laden.
+Rainbow verwendet für alle Niederschlagsbilder `precip-global` mit der Farbpalette 8 und liefert seine PNGs über den HTML-SDK-Kanal von Symcon. Der API-Schlüssel bleibt auf dem Server. Die statische Kachelvorschau ohne aktive SDK-Verbindung kann deshalb keine Rainbow-Bilder laden.
 
 Die Zeitangabe warnt bei MeteoSchweiz nach 15 Minuten und bei den übrigen Anbietern nach 25 Minuten vor alten Daten. Für Rainbow zählt der Snapshot, auch wenn gerade eine Prognose angezeigt wird.
 
@@ -159,6 +179,9 @@ Feedback, Verbesserungsvorschläge und Pull Requests sind jederzeit willkommen.
 ---
 
 ## Versionen
+
+**Version 1.8 (22.12.2026)**
+* Rainbow Global mit optionaler Standortprognose, Regenbeginn und Regenende sowie monatlichem Abrufzähler.
 
 **Version 1.7 (16.12.2026)**
 * MeteoSwiss zeigt zwei Stunden Radarhistorie. Fehlende Bilder werden automatisch nachgeladen.
