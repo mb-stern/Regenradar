@@ -4,6 +4,7 @@ const {readFileSync} = require('node:fs');
 (async () => {
     const source = readFileSync(process.argv[2] || '/tmp/regenradar-test.js', 'utf8');
     const theme = source.slice(source.indexOf('function wrFollowTheme('), source.indexOf('function wrInitMap('));
+    if (theme.includes('matchMedia')) throw Error('Theme must only use Symcon colors');
     const functions = source.slice(source.indexOf('function wrRadarColor('), source.indexOf('// Leaflet imageOverlay'));
     const tileFunctions = source.slice(source.indexOf('const wrPending'), source.indexOf('function wrAttachTileDebug(')) + source.slice(source.indexOf('function wrBuildRadarLayer('), source.indexOf('function wrRadarCacheKey('));
     const legendFunctions = source.slice(source.indexOf('function wrEscapeHtml('), source.indexOf('function wrRenderWeather('));
@@ -61,7 +62,11 @@ async function testTheme() {
  document.body.style.setProperty('--content-color','#111');
  await check(true);
  document.body.style.removeProperty('--content-color');
- await check(!matchMedia('(prefers-color-scheme: dark)').matches);
+ await check(true);
+ style.setProperty('--card-color','#111');
+ await check(false);
+ style.removeProperty('--card-color');
+ await check(false);
  if(actions.length || testReloadCount)throw Error('Theme must not reload the map');
 }
 function testProviders() {

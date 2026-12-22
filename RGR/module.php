@@ -1569,7 +1569,6 @@ function wrFollowTheme() {
     const probe = document.createElement('span');
     probe.style.cssText = 'display:none;background-color:var(--card-color,transparent);color:var(--content-color,transparent)';
     root.appendChild(probe);
-    const dark = window.matchMedia('(prefers-color-scheme: dark)');
 
     function isLight(color) {
         if (!color.startsWith('rgb')) return null;
@@ -1583,7 +1582,8 @@ function wrFollowTheme() {
         const style = getComputedStyle(probe);
         const background = isLight(style.backgroundColor);
         const text = isLight(style.color);
-        const light = background ?? (text === null ? !dark.matches : !text);
+        if (background === null && text === null) return;
+        const light = background ?? !text;
         root.classList.toggle('wr-light', light);
     }
 
@@ -1592,8 +1592,6 @@ function wrFollowTheme() {
         observer.observe(element, {attributes:true});
     }
     observer.observe(document.head, {childList:true, characterData:true, subtree:true, attributes:true});
-    if (dark.addEventListener) dark.addEventListener('change', update);
-    else dark.addListener(update);
     document.addEventListener('visibilitychange', update);
     update();
 }

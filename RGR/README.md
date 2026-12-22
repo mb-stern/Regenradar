@@ -132,7 +132,7 @@ Die Zeitangabe warnt bei MeteoSchweiz nach 15 Minuten und bei den übrigen Anbie
 * Kartenstil
 * Startzoom
 
-Die Kachel übernimmt automatisch das helle oder dunkle Design der Symcon-Visualisierung. Fehlen Angaben zu Hintergrund- und Textfarbe, verwendet sie das Systemdesign.
+Die Kachel übernimmt automatisch das helle oder dunkle Design der Symcon-Visualisierung. Massgeblich sind ausschliesslich die Hintergrund- und Textfarbe der Kachel in Symcon.
 
 ---
 
