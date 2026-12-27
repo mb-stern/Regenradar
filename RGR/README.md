@@ -62,11 +62,11 @@ Standardmässig wird die Standortprognose im Hintergrund nicht abgerufen.
 
 Das Radar wird
 
-* nach zwei Sekunden sichtbarer Kachel gestartet,
+* sofort gestartet, sobald die Kachel sichtbar ist,
 * anschliessend alle 60 Sekunden für alle drei Anbieter,
 * ausschließlich solange die Visualisierung geöffnet bzw. sichtbar ist.
 
-Beim erneuten Öffnen nutzt die Kachel weniger als 60 Sekunden alte Radarantworten weiter. Nach einer Verbindungsunterbrechung versucht sie den Abruf nach 5 und 15 Sekunden, danach im Minutentakt. In den ersten drei Sekunden nach dem Start lädt sie jeweils nur eine Radarkachel gleichzeitig.
+Beim Öffnen und Wiederöffnen nutzt die Kachel weniger als 60 Sekunden alte Radardaten direkt. Fehlen aktuelle Daten, fordert sie diese einmal an. Nach einer Verbindungsunterbrechung versucht sie den Abruf nach 5 und 15 Sekunden, danach im Minutentakt. In den ersten drei Sekunden nach dem Start lädt sie jeweils nur eine Radarkachel gleichzeitig.
 
 Die [Rainbow-Snapshot-Abfrage](https://doc.rainbow.ai/) ist kostenlos. Neu abgerufene Kartenbilder zählen zum Kontingent. Die optionale Standortprognose hat einen eigenen Zeitplan.
 

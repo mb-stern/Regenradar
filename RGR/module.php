@@ -1805,7 +1805,14 @@ function wrHandlePayload(payload) {
 
     if (payload.type === 'init') {
         wrRenderWeather(payload.data.weather);
-        // Das eingebettete Radar kann veraltet sein. Erst nach einer aktuellen Antwort Bilder laden.
+        // Symcon kann älteres HTML wiederverwenden. Nur frische Metadaten übernehmen.
+        const radar = payload.data.radar;
+        const updated = Number(radar?.updatedAt) * 1000;
+        const age = Date.now() - updated;
+        if (radar?.frames?.length && age >= 0 && age < WR_RADAR_REFRESH_MS) {
+            wrLatestRadar = radar;
+            wrLastReply = updated;
+        }
         return;
     }
 
@@ -1901,16 +1908,12 @@ function wrUseRadarReply() {
 
 function wrStartRadarRefreshTimer() {
     if (!wrVisible() || wrStarted || wrRadarRefreshTimer !== null) return;
-    wrRadarRefreshTimer = setTimeout(() => {
-        wrRadarRefreshTimer = null;
-        if (!wrVisible()) return;
-        wrStarted = true;
-        wrInitMap(wrConfig);
-        if (wrMap) wrMap.invalidateSize();
-        // Auch andere offene Kacheln können aktuelle Daten geliefert haben.
-        if (wrLastReply !== null && Date.now() - wrLastReply < WR_RADAR_REFRESH_MS) wrUseRadarReply();
-        else wrRefreshRadar();
-    }, 2000);
+    wrStarted = true;
+    wrInitMap(wrConfig);
+    if (wrMap) wrMap.invalidateSize();
+    const age = Date.now() - wrLastReply;
+    if (wrLastReply !== null && age >= 0 && age < WR_RADAR_REFRESH_MS) wrUseRadarReply();
+    else wrRefreshRadar();
 }
 
 function wrHandleRadarVisibilityChange() {
