@@ -2,6 +2,7 @@
 
 class Regenradar extends IPSModuleStrict
 {
+    private const OPEN_FREE_MAP = ['auto' => 'Automatisch', 'liberty' => 'Liberty', 'bright' => 'Bright', 'positron' => 'Positron', 'dark' => 'Dark', 'fiord' => 'Fiord'];
     private const RAINBOW_LAYER = 'precip-global';
 
     public function Create(): void
@@ -217,6 +218,10 @@ class Regenradar extends IPSModuleStrict
                                 ['caption' => 'HOT', 'value' => 'hot'],
                                 ['caption' => 'OSM FR', 'value' => 'osmfr'],
                                 ['caption' => 'OpenTopo', 'value' => 'opentopo'],
+                                ...array_map(static fn(string $id): array => [
+                                    'caption' => 'OpenFreeMap – ' . self::OPEN_FREE_MAP[$id],
+                                    'value' => 'ofm-' . $id
+                                ], array_keys(self::OPEN_FREE_MAP)),
                             ],
                         ],
                     ],
@@ -1566,7 +1571,78 @@ function wrRenderWeather(payload) {
     wrRenderForecast(payload.forecast || []);
 }
 
-function wrFollowTheme() {
+function wrLoadMapAsset(url, css = false) {
+    return new Promise((resolve, reject) => {
+        const asset = document.createElement(css ? 'link' : 'script');
+        if (css) {
+            asset.rel = 'stylesheet';
+            asset.href = url;
+        } else {
+            asset.src = url;
+        }
+        asset.onload = resolve;
+        asset.onerror = () => reject(new Error(url));
+        document.head.appendChild(asset);
+    });
+}
+
+function wrOpenFreeMapUrl(style, light) {
+    const name = style === 'auto' ? (light ? 'positron' : 'dark') : style;
+    return 'https://tiles.openfreemap.org/styles/' + name;
+}
+
+async function wrOpenFreeMap(style, useStreet) {
+    const dist = 'https://unpkg.com/maplibre-gl@5.15.0/dist/maplibre-gl';
+    const credits = '<a href="https://openfreemap.org/">OpenFreeMap</a> © <a href="https://openmaptiles.org/">OpenMapTiles</a> Data from <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>';
+    let layer, gl, timer, failed = false;
+
+    function fallback() {
+        if (failed) return;
+        failed = true;
+        clearTimeout(timer);
+        if (layer && wrMap.hasLayer(layer)) {
+            // Bei fehlendem WebGL kann der Konstruktor vor der Initialisierung abbrechen.
+            if (!gl) layer.onRemove = () => wrMap.getPane('wrBase').replaceChildren();
+            wrMap.removeLayer(layer);
+        }
+        useStreet();
+    }
+
+    try {
+        timer = setTimeout(fallback, 20000);
+        await Promise.all([wrLoadMapAsset(dist + '.css', true), wrLoadMapAsset(dist + '.js')]);
+        if (failed) return;
+        await wrLoadMapAsset('https://unpkg.com/@maplibre/maplibre-gl-leaflet@0.1.4/leaflet-maplibre-gl.js');
+        if (failed) return;
+
+        // Unterhalb des Leaflet-TilePane bleiben alle Radar-Ebenen sichtbar.
+        const pane = wrMap.createPane('wrBase');
+        pane.style.zIndex = '150';
+        pane.style.pointerEvents = 'none';
+        const light = document.getElementById('wetterradar-root').classList.contains('wr-light');
+        layer = L.maplibreGL({
+            pane: 'wrBase',
+            style: wrOpenFreeMapUrl(style, light),
+            attributionControl: {customAttribution: credits}
+        });
+        layer.addTo(wrMap);
+        gl = layer.getMaplibreMap();
+        gl.on('style.load', () => clearTimeout(timer));
+        gl.on('webglcontextlost', fallback);
+        wrBaseLayer = layer;
+        if (style === 'auto') {
+            layer.applyTheme = light => {
+                clearTimeout(timer);
+                timer = setTimeout(fallback, 20000);
+                gl.setStyle(wrOpenFreeMapUrl(style, light), {diff: false});
+            };
+        }
+    } catch (error) {
+        fallback();
+    }
+}
+
+function wrFollowTheme(onChange) {
     const root = document.getElementById('wetterradar-root');
     if (!root) return;
 
@@ -1589,7 +1665,9 @@ function wrFollowTheme() {
         const text = isLight(style.color);
         if (background === null && text === null) return;
         const light = background ?? !text;
+        if (root.classList.contains('wr-light') === light) return;
         root.classList.toggle('wr-light', light);
+        if (onChange) onChange(light);
     }
 
     const observer = new MutationObserver(update);
@@ -1607,7 +1685,7 @@ function wrInitMap(config) {
     wrRenderLegend(config.legend || null);
     wrSetTileDebugVisible();
 
-    wrFollowTheme();
+    wrFollowTheme(light => wrBaseLayer?.applyTheme?.(light));
 
     wrMap = L.map('map', {
         zoomControl: true,
@@ -1626,7 +1704,11 @@ function wrInitMap(config) {
         options.subdomains = config.mapSubdomains;
     }
 
-    wrBaseLayer = L.tileLayer(config.mapTileUrl, options).addTo(wrMap);
+    function useRaster() {
+        wrBaseLayer = L.tileLayer(config.mapTileUrl, options).addTo(wrMap);
+    }
+    if (config.openFreeMapStyle) wrOpenFreeMap(config.openFreeMapStyle, useRaster);
+    else useRaster();
     L.marker([config.lat, config.lon]).addTo(wrMap).bindPopup('Standort');
 }
 
@@ -2289,7 +2371,7 @@ HTML;
         $provider = $this->ReadPropertyString('RadarProvider');
         $radarMaxZoom = 18; // Höherer Kartenzoom vergrößert vorhandene Radardaten (Overzoom).
         $zoom = min(max(1, $this->ReadPropertyInteger('Zoom')), $radarMaxZoom);
-        [$mapTileUrl, $mapAttribution, $subdomains] = $this->GetMapStyle();
+        [$mapTileUrl, $mapAttribution, $subdomains, $openFreeMapStyle] = $this->GetMapStyle();
 
         return [
             'lat' => $lat,
@@ -2301,6 +2383,7 @@ HTML;
             'showTileDebug' => $this->ReadPropertyBoolean('ShowTileDebug'),
             'legend' => $this->BuildRadarLegendPayload(),
             'radarPalette' => $this->GetRadarPalette(),
+            'openFreeMapStyle' => $openFreeMapStyle,
             'mapTileUrl' => $mapTileUrl,
             'mapAttribution' => $mapAttribution,
             'mapSubdomains' => $subdomains
@@ -3004,6 +3087,7 @@ HTML;
         ];
 
         $style = $this->ReadPropertyString('MapStyle');
+        $vector = str_starts_with($style, 'ofm-') ? substr($style, 4) : null;
         if (!isset($mapStyles[$style])) {
             $style = 'street';
         }
@@ -3011,7 +3095,8 @@ HTML;
         return [
             $mapStyles[$style]['url'],
             $mapStyles[$style]['attribution'],
-            $mapStyles[$style]['subdomains'] ?? []
+            $mapStyles[$style]['subdomains'] ?? [],
+            isset(self::OPEN_FREE_MAP[$vector]) ? $vector : null
         ];
     }
 

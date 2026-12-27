@@ -73,6 +73,20 @@ for ($i = 0; $i < 2; $i++) {
 $form = json_decode($module->GetConfigurationForm(), true, 512, JSON_THROW_ON_ERROR);
 check(count($form['elements']) > 0, 'Configuration form missing');
 check(!str_contains(json_encode($form), '"name":"Theme"'), 'Theme follows Symcon automatically');
+$mapConfig = new ReflectionMethod(Regenradar::class, 'BuildClientConfig');
+check($module->properties['MapStyle'] === 'street', 'Preserve Street default');
+$street = $mapConfig->invoke($module)['mapTileUrl'];
+foreach (['auto', 'liberty', 'bright', 'positron', 'dark', 'fiord'] as $style) {
+    $module->properties['MapStyle'] = 'ofm-' . $style;
+    check(str_contains(json_encode($form), '"value":"ofm-' . $style . '"'), 'Missing OpenFreeMap option ' . $style);
+    $map = $mapConfig->invoke($module);
+    check($map['openFreeMapStyle'] === $style && $map['mapTileUrl'] === $street, 'Vector style and Street fallback');
+}
+foreach (['ofm-unknown', 'topo', 'natgeo', 'satellite', 'hot', 'osmfr', 'opentopo', 'street'] as $style) {
+    $module->properties['MapStyle'] = $style;
+    $map = $mapConfig->invoke($module);
+    check($map['openFreeMapStyle'] === null && !empty($map['mapTileUrl']), 'Raster style ' . $style);
+}
 $buttons = array_values(array_filter($form['actions'], static fn(array $item): bool => $item['type'] === 'Button'));
 check(!$buttons, 'No manual connection button');
 check(str_contains(json_encode($form, JSON_UNESCAPED_UNICODE), 'API-Schlüssel fehlt'), 'Missing key shown automatically');

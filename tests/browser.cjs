@@ -3,7 +3,7 @@
 const {readFileSync} = require('node:fs');
 (async () => {
     const source = readFileSync(process.argv[2] || '/tmp/regenradar-test.js', 'utf8');
-    const theme = source.slice(source.indexOf('function wrFollowTheme('), source.indexOf('function wrInitMap('));
+    const theme = source.slice(source.indexOf('function wrOpenFreeMapUrl('), source.indexOf('function wrInitMap('));
     if (theme.includes('matchMedia')) throw Error('Theme must only use Symcon colors');
     const functions = source.slice(source.indexOf('function wrRadarColor('), source.indexOf('// Leaflet imageOverlay'));
     const tileFunctions = source.slice(source.indexOf('const wrPending'), source.indexOf('function wrAttachTileDebug(')) + source.slice(source.indexOf('function wrBuildRadarLayer('), source.indexOf('function wrRadarCacheKey('));
@@ -47,7 +47,11 @@ async function testTheme() {
   if(root.classList.contains('wr-light')!==light)throw Error('Wrong theme: '+light);
  }
  style.setProperty('--card-color','#fff');
- wrFollowTheme();
+ const changes=[];
+ wrFollowTheme(light=>changes.push(wrOpenFreeMapUrl('auto',light).split('/').pop()));
+ for(const style of ['liberty','bright','positron','dark','fiord']){
+  if(wrOpenFreeMapUrl(style,true)!==wrOpenFreeMapUrl(style,false))throw Error('Fixed style changed');
+ }
  await check(true);
  style.setProperty('--card-color','rgb(32, 40, 48)');
  await check(false);
@@ -67,6 +71,7 @@ async function testTheme() {
  await check(false);
  style.removeProperty('--card-color');
  await check(false);
+ if(changes.join()!=='positron,dark,positron,dark,positron,dark')throw Error('Unexpected style changes '+changes);
  if(actions.length || testReloadCount)throw Error('Theme must not reload the map');
 }
 function testProviders() {
