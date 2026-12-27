@@ -76,7 +76,15 @@ check(!str_contains(json_encode($form), '"name":"Theme"'), 'Theme follows Symcon
 $mapConfig = new ReflectionMethod(Regenradar::class, 'BuildClientConfig');
 check($module->properties['MapStyle'] === 'street', 'Preserve Street default');
 $street = $mapConfig->invoke($module)['mapTileUrl'];
-foreach (['auto', 'liberty', 'bright', 'positron', 'dark', 'fiord'] as $style) {
+foreach (['ofm-auto', 'ofm-dark', 'ofm-fiord'] as $legacy) {
+    $module->properties['MapStyle'] = $legacy;
+    check(!str_contains(json_encode($form), $legacy), 'Removed style still selectable');
+    check($mapConfig->invoke($module)['openFreeMapStyle'] === 'positron', 'Legacy style uses Positron');
+    $legacyForm = json_decode($module->GetConfigurationForm(), true, 512, JSON_THROW_ON_ERROR);
+    $items = array_merge(...array_column($legacyForm['elements'], 'items'));
+    check(array_column($items, 'value', 'name')['MapStyle'] === 'ofm-positron', 'Form shows Positron');
+}
+foreach (['liberty', 'bright', 'positron'] as $style) {
     $module->properties['MapStyle'] = 'ofm-' . $style;
     check(str_contains(json_encode($form), '"value":"ofm-' . $style . '"'), 'Missing OpenFreeMap option ' . $style);
     $map = $mapConfig->invoke($module);

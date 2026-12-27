@@ -2,7 +2,7 @@
 
 class Regenradar extends IPSModuleStrict
 {
-    private const OPEN_FREE_MAP = ['auto' => 'Automatisch', 'liberty' => 'Liberty', 'bright' => 'Bright', 'positron' => 'Positron', 'dark' => 'Dark', 'fiord' => 'Fiord'];
+    private const OPEN_FREE_MAP = ['liberty' => 'Liberty', 'bright' => 'Bright', 'positron' => 'Positron'];
     private const RAINBOW_LAYER = 'precip-global';
 
     public function Create(): void
@@ -210,6 +210,7 @@ class Regenradar extends IPSModuleStrict
                             'type' => 'Select',
                             'name' => 'MapStyle',
                             'caption' => 'Kartenstil',
+                            'value' => $this->SelectedMapStyle(),
                             'options' => [
                                 ['caption' => 'Street', 'value' => 'street'],
                                 ['caption' => 'Topo', 'value' => 'topo'],
@@ -763,7 +764,8 @@ let wrFrames = [];
 let wrFrameIndex = 0;
 let wrAnimationTimer = null;
 let wrRadarRefreshTimer = null;
-let wrLastRadarRequestAt = 0;
+let wrRadarReady = false;
+let wrSlowStartUntil = 0;
 let wrRadarLayerCache = {};
 let wrRadarObjectUrlCache = {};
 let wrRadarLoadedAtCache = {};
@@ -917,6 +919,7 @@ const wrJobs = [];
 const wrRetries = new Map();
 let wrActive = 0;
 let wrPauseUntil = 0;
+let wrTransportUntil = 0;
 let wrWake = null;
 let wrSerial = 0;
 const wrClient = Math.random().toString(36).slice(2);
@@ -936,7 +939,9 @@ function wrRequestRainbow(frame, coords, signal) {
             signal.removeEventListener('abort', cancel);
         }
         function cancel() {
+            if (!wrPending.has(id)) return;
             cleanup();
+            if (!signal.aborted) wrTransportUntil = Date.now() + 5000;
             reject(new Error('Rainbow-Anfrage abgebrochen'));
         }
         signal.addEventListener('abort', cancel, {once:true});
@@ -949,7 +954,7 @@ function wrRequestRainbow(frame, coords, signal) {
                 id, snapshot:frame.snapshot, offset:frame.offset, z:coords.z, x:coords.x, y:coords.y
             }));
             if (result === false) cancel();
-            else Promise.resolve(result).catch(cancel);
+            else Promise.resolve(result).then(value => { if (value === false) cancel(); }, cancel);
         } catch (e) { cancel(); }
     });
 }
@@ -996,13 +1001,14 @@ function wrUseImage(job, src) {
 
 function wrPump() {
     clearTimeout(wrWake);
-    if (document.visibilityState === 'hidden') return;
-    while (wrActive < 4 && wrJobs.length) {
+    if (!wrRadarReady || !wrVisible()) return;
+    const limit = Date.now() < wrSlowStartUntil ? 1 : 4;
+    while (wrActive < limit && wrJobs.length) {
         const job = wrJobs[0];
         if (job.disposed) { wrJobs.shift(); continue; }
         const now = Date.now();
         while (wrRequests.length && wrRequests[0] <= now - 60000) wrRequests.shift();
-        const wait = Math.max(wrPauseUntil, job.url && wrRequests.length >= 90 ? wrRequests[0] + 60000 : 0) - now;
+        const wait = Math.max(wrPauseUntil, job.url ? 0 : wrTransportUntil, job.url && wrRequests.length >= 90 ? wrRequests[0] + 60000 : 0) - now;
         if (wait > 0) {
             if (wrRadarLayer) wrShowStatus(wrRadarLayer, job.frame);
             wrWake = setTimeout(wrPump, wait);
@@ -1050,7 +1056,7 @@ function wrRetry(layer, frame, key) {
     const delay = Math.max([5000, 15000, 60000][attempt], wrPauseUntil - Date.now());
     layer.wrRetryTimer = setTimeout(() => {
         layer.wrRetryTimer = null;
-        if (wrRadarLayer !== layer || !layer.wrLoadError || document.visibilityState !== 'visible') return;
+        if (wrRadarLayer !== layer || !layer.wrLoadError || !wrRadarReady || !wrVisible()) return;
         wrRetries.set(key, attempt + 1);
         wrDisposeLayer(key, layer);
         wrShowFrame(wrFrameIndex);
@@ -1230,8 +1236,10 @@ function wrMeteoswissLatitude(row, height, south, north) {
 }
 
 async function wrBuildMeteoswissImage(frame, layer, cacheKey) {
+    if (!wrRadarReady || !wrVisible()) throw new Error('Radar pausiert');
     const Module = await wrGetH5Module();
     if (layer.wrDisposed) return;
+    if (!wrRadarReady || !wrVisible()) throw new Error('Radar pausiert');
     const controller = layer.wrController;
     const timer = setTimeout(() => controller.abort(), 15000);
     let bytes;
@@ -1339,7 +1347,7 @@ function wrPruneRadarLayerCache(validKeys) {
 }
 
 function wrShowFrame(index) {
-    if (!wrMap || !wrFrames.length) return;
+    if (!wrRadarReady || !wrVisible() || !wrMap || !wrFrames.length) return;
     index = wrWrapFrameIndex(index);
     const frame = wrFrames[index];
     const key = wrRadarCacheKey(frame);
@@ -1508,7 +1516,7 @@ function wrRenderLegend(legend) {
                 providerSelect.disabled = false;
                 providerSelect.value = currentProvider;
                 wrStartRadarRefreshTimer();
-                if (wasPlaying && document.visibilityState === 'visible') wrPlayAnimation();
+                if (wasPlaying && wrVisible()) wrPlayAnimation();
                 wrSetText('wr-frame-time', 'Anbieterwechsel fehlgeschlagen');
             }
             try {
@@ -1586,48 +1594,6 @@ function wrLoadMapAsset(url, css = false) {
     });
 }
 
-function wrOpenFreeMapStyle(style, light, positron) {
-    if (style !== 'auto') return 'https://tiles.openfreemap.org/styles/' + style;
-    if (light) return positron;
-
-    // Nur die Farben der Basiskarte ändern. Das Original bleibt für den Tag erhalten.
-    const fills = {
-        water: '#161616', park: '#343434', landcover_wood: '#303030',
-        landuse_residential: '#505050', building: '#666666',
-        landcover_glacier: '#707070', landcover_ice_shelf: '#707070'
-    };
-    const lines = {
-        waterway: '#202020', boundary_2: '#ededed', boundary_disputed: '#ededed',
-        boundary_3: '#999999', highway_minor: '#808080', highway_path: '#747474'
-    };
-    function lineColor(id) {
-        if (id.endsWith('_casing')) return '#252525';
-        if (id.includes('motorway')) return '#cccccc';
-        if (id.includes('major')) return '#aaaaaa';
-        return lines[id] || '#686868';
-    }
-
-    const layers = positron.layers.map(layer => {
-        const {id, type} = layer;
-        const paint = {...layer.paint};
-        if (type === 'background') paint['background-color'] = '#404040';
-        if (type === 'fill') {
-            paint['fill-color'] = fills[id] || '#555555';
-            if ('fill-outline-color' in paint) paint['fill-outline-color'] = '#383838';
-        }
-        if (type === 'line') paint['line-color'] = lineColor(id);
-        if (type === 'symbol' && layer.layout?.['text-field'] && !id.includes('shield')) {
-            const place = id.startsWith('label_');
-            paint['text-color'] = place ? '#ffffff' : '#dedede';
-            paint['text-halo-color'] = '#101010';
-            paint['text-halo-width'] = place ? 2 : 1.25;
-            paint['text-halo-blur'] = 0;
-        }
-        return {...layer, paint};
-    });
-    return {...positron, layers};
-}
-
 async function wrOpenFreeMap(style, useStreet) {
     const dist = 'https://unpkg.com/maplibre-gl@5.15.0/dist/maplibre-gl';
     const credits = '<a href="https://openfreemap.org/">OpenFreeMap</a> © <a href="https://openmaptiles.org/">OpenMapTiles</a> Data from <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>';
@@ -1652,22 +1618,13 @@ async function wrOpenFreeMap(style, useStreet) {
         await wrLoadMapAsset('https://unpkg.com/@maplibre/maplibre-gl-leaflet@0.1.4/leaflet-maplibre-gl.js');
         if (failed) return;
 
-        let positron;
-        if (style === 'auto') {
-            const response = await fetch(wrOpenFreeMapStyle('positron'));
-            if (!response.ok) throw new Error('OpenFreeMap HTTP ' + response.status);
-            positron = await response.json();
-            if (failed) return;
-        }
-
         // Unterhalb des Leaflet-TilePane bleiben alle Radar-Ebenen sichtbar.
         const pane = wrMap.createPane('wrBase');
         pane.style.zIndex = '150';
         pane.style.pointerEvents = 'none';
-        const light = document.getElementById('wetterradar-root').classList.contains('wr-light');
         layer = L.maplibreGL({
             pane: 'wrBase',
-            style: wrOpenFreeMapStyle(style, light, positron),
+            style: 'https://tiles.openfreemap.org/styles/' + style,
             attributionControl: {customAttribution: credits}
         });
         layer.addTo(wrMap);
@@ -1675,15 +1632,12 @@ async function wrOpenFreeMap(style, useStreet) {
         gl.on('style.load', () => clearTimeout(timer));
         gl.on('webglcontextlost', fallback);
         wrBaseLayer = layer;
-        if (style === 'auto') {
-            layer.applyTheme = light => gl.setStyle(wrOpenFreeMapStyle(style, light, positron));
-        }
     } catch (error) {
         fallback();
     }
 }
 
-function wrFollowTheme(onChange) {
+function wrFollowTheme() {
     const root = document.getElementById('wetterradar-root');
     if (!root) return;
 
@@ -1708,7 +1662,6 @@ function wrFollowTheme(onChange) {
         const light = background ?? !text;
         if (root.classList.contains('wr-light') === light) return;
         root.classList.toggle('wr-light', light);
-        if (onChange) onChange(light);
     }
 
     const observer = new MutationObserver(update);
@@ -1725,8 +1678,6 @@ function wrInitMap(config) {
 
     wrRenderLegend(config.legend || null);
     wrSetTileDebugVisible();
-
-    wrFollowTheme(light => wrBaseLayer?.applyTheme?.(light));
 
     wrMap = L.map('map', {
         zoomControl: true,
@@ -1845,18 +1796,16 @@ function wrHandlePayload(payload) {
             return;
         } catch (e) {
             if (payload.data) {
-                wrInitMap(payload.data.config);
                 wrRenderWeather(payload.data.weather);
-                wrRenderRadar(payload.data.radar);
+                wrHandlePayload({type:'radar', data:payload.data.radar});
             }
             return;
         }
     }
 
     if (payload.type === 'init') {
-        wrInitMap(payload.data.config);
         wrRenderWeather(payload.data.weather);
-        wrRenderRadar(payload.data.radar);
+        // Das eingebettete Radar kann veraltet sein. Erst nach einer aktuellen Antwort Bilder laden.
         return;
     }
 
@@ -1866,7 +1815,10 @@ function wrHandlePayload(payload) {
     }
 
     if (payload.type === 'radar') {
-        wrRenderRadar(payload.data);
+        wrLatestRadar = payload.data;
+        wrLastReply = Date.now();
+        wrReplyDeadline = 0;
+        wrUseRadarReply();
         return;
     }
 }
@@ -1882,26 +1834,93 @@ function handleMessage(message) {
 
 
 const WR_RADAR_REFRESH_MS = 60000;
-function wrStartRadarRefreshTimer(){
-    wrStopRadarRefreshTimer();
-    if(document.visibilityState!=='visible') return;
-    wrRadarRefreshTimer=window.setInterval(function(){
-        if(document.visibilityState==='visible'){requestAction('RefreshRadar',true);}
-    },WR_RADAR_REFRESH_MS);
+let wrInView = !('IntersectionObserver' in window);
+let wrPageHidden = false;
+let wrStarted = false;
+let wrRefreshRequest = null;
+let wrReplyDeadline = 0;
+let wrFailures = 0;
+let wrLastReply = null;
+let wrLatestRadar = null;
+
+function wrVisible() {
+    return wrInView && !wrPageHidden && document.visibilityState === 'visible' && navigator.onLine !== false;
 }
-function wrStopRadarRefreshTimer(){
-    if(wrRadarRefreshTimer!==null){clearInterval(wrRadarRefreshTimer);wrRadarRefreshTimer=null;}
+
+function wrStopRadarRefreshTimer() {
+    clearTimeout(wrRadarRefreshTimer);
+    wrRadarRefreshTimer = null;
+    wrRefreshRequest = null;
+    wrStarted = false;
+    wrRadarReady = false;
 }
-function wrHandleRadarVisibilityChange(){
-    if(document.visibilityState==='visible'){
-        wrPump();
-        requestAction('RefreshRadar',true);
-        wrStartRadarRefreshTimer();
-    }else{
+
+function wrScheduleRefresh(delay) {
+    clearTimeout(wrRadarRefreshTimer);
+    wrRadarRefreshTimer = setTimeout(wrRefreshRadar, delay);
+}
+
+function wrRefreshRadar() {
+    if (!wrStarted || !wrVisible() || wrRefreshRequest) return;
+    // Beim schnellen Wiederöffnen kann die vorherige Antwort noch unterwegs sein.
+    if (Date.now() < wrReplyDeadline) {
+        wrScheduleRefresh(wrReplyDeadline - Date.now());
+        return;
+    }
+    const request = {};
+    wrRefreshRequest = request;
+    wrReplyDeadline = Date.now() + 15000;
+    function failed() {
+        if (wrRefreshRequest !== request) return;
+        wrRefreshRequest = null;
+        wrReplyDeadline = 0;
+        wrRadarReady = false;
+        wrStopAnimation();
+        wrSetText('wr-frame-time', 'Verbindung unterbrochen · neuer Versuch…');
+        wrScheduleRefresh([5000, 15000][wrFailures++] || WR_RADAR_REFRESH_MS);
+    }
+    // Symcon sendet die Radarantwort separat über handleMessage.
+    wrRadarRefreshTimer = setTimeout(failed, 15000);
+    try {
+        const result = requestAction('RefreshRadar', true);
+        if (result === false) failed();
+        else Promise.resolve(result).then(value => { if (value === false) failed(); }, failed);
+    } catch (error) { failed(); }
+}
+
+function wrUseRadarReply() {
+    if (!wrStarted || !wrVisible()) return;
+    wrRefreshRequest = null;
+    wrFailures = 0;
+    if (!wrRadarReady) wrSlowStartUntil = Date.now() + 3000;
+    wrRadarReady = true;
+    wrScheduleRefresh(Math.max(0, WR_RADAR_REFRESH_MS - (Date.now() - wrLastReply)));
+    wrRenderRadar(wrLatestRadar);
+    wrPump();
+}
+
+function wrStartRadarRefreshTimer() {
+    if (!wrVisible() || wrStarted || wrRadarRefreshTimer !== null) return;
+    wrRadarRefreshTimer = setTimeout(() => {
+        wrRadarRefreshTimer = null;
+        if (!wrVisible()) return;
+        wrStarted = true;
+        wrInitMap(wrConfig);
+        if (wrMap) wrMap.invalidateSize();
+        // Auch andere offene Kacheln können aktuelle Daten geliefert haben.
+        if (wrLastReply !== null && Date.now() - wrLastReply < WR_RADAR_REFRESH_MS) wrUseRadarReply();
+        else wrRefreshRadar();
+    }, 2000);
+}
+
+function wrHandleRadarVisibilityChange() {
+    if (wrVisible()) wrStartRadarRefreshTimer();
+    else {
         wrStopRadarRefreshTimer();
         wrStopAnimation();
     }
 }
+
 function wrPlaceControlsOnPhone() {
     const root = document.getElementById('wetterradar-root');
     const controls = document.getElementById('wr-controls');
@@ -2017,38 +2036,36 @@ function wrPlaceControlsOnPhone() {
 }
 
 
+wrFollowTheme();
 wrSetupControls();
 wrHandlePayload(WR_INITIAL);
 wrPlaceControlsOnPhone();
 
-// WR_INITIAL kann von IP-Symcon aus einem bereits erzeugten HTML stammen.
-// Deshalb beim tatsächlichen Öffnen der sichtbaren Visualisierung immer
-// einmal aktuelle Radar-Metadaten anfordern. Danach läuft der normale Rhythmus.
-wrLastRadarRequestAt = 0;
-
 setInterval(() => {
-    if (document.visibilityState === 'visible' && wrRadarLayer && wrFrames.length) {
+    if (wrRadarReady && wrVisible() && wrRadarLayer && wrFrames.length) {
         wrShowStatus(wrRadarLayer, wrFrames[wrFrameIndex]);
     }
 }, 30000);
 document.addEventListener('visibilitychange', wrHandleRadarVisibilityChange);
-window.addEventListener('pagehide', function() {
-    wrStopRadarRefreshTimer();
-    wrStopAnimation();
+window.addEventListener('offline', wrHandleRadarVisibilityChange);
+window.addEventListener('online', wrHandleRadarVisibilityChange);
+window.addEventListener('pagehide', () => {
+    wrPageHidden = true;
+    wrHandleRadarVisibilityChange();
 });
-window.addEventListener('beforeunload', function() {
-    wrStopRadarRefreshTimer();
-    wrStopAnimation();
+window.addEventListener('pageshow', () => {
+    wrPageHidden = false;
+    wrHandleRadarVisibilityChange();
 });
-
-if (document.visibilityState === 'visible') {
-    requestAction('RefreshRadar', true);
-    wrStartRadarRefreshTimer();
+if ('IntersectionObserver' in window) {
+    const observer = new IntersectionObserver(entries => {
+        wrInView = entries[entries.length - 1].isIntersecting;
+        wrHandleRadarVisibilityChange();
+    });
+    observer.observe(document.getElementById('wetterradar-root'));
 }
+wrHandleRadarVisibilityChange();
 
-setTimeout(function() {
-    if (wrMap) wrMap.invalidateSize();
-}, 250);
 </script>
 HTML;
     }
@@ -3091,6 +3108,12 @@ HTML;
         return !($latitude === 0.0 && $longitude === 0.0);
     }
 
+    private function SelectedMapStyle(): string
+    {
+        $style = $this->ReadPropertyString('MapStyle');
+        return in_array($style, ['ofm-auto', 'ofm-dark', 'ofm-fiord'], true) ? 'ofm-positron' : $style;
+    }
+
     private function GetMapStyle(): array
     {
         $mapStyles = [
@@ -3127,7 +3150,7 @@ HTML;
             ]
         ];
 
-        $style = $this->ReadPropertyString('MapStyle');
+        $style = $this->SelectedMapStyle();
         $vector = str_starts_with($style, 'ofm-') ? substr($style, 4) : null;
         if (!isset($mapStyles[$style])) {
             $style = 'street';

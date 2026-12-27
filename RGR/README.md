@@ -62,9 +62,11 @@ Standardmässig wird die Standortprognose im Hintergrund nicht abgerufen.
 
 Das Radar wird
 
-* beim Öffnen der Visualisierung sofort aktualisiert,
+* nach zwei Sekunden sichtbarer Kachel gestartet,
 * anschliessend alle 60 Sekunden für alle drei Anbieter,
 * ausschließlich solange die Visualisierung geöffnet bzw. sichtbar ist.
+
+Beim erneuten Öffnen nutzt die Kachel weniger als 60 Sekunden alte Radarantworten weiter. Nach einer Verbindungsunterbrechung versucht sie den Abruf nach 5 und 15 Sekunden, danach im Minutentakt. In den ersten drei Sekunden nach dem Start lädt sie jeweils nur eine Radarkachel gleichzeitig.
 
 Die [Rainbow-Snapshot-Abfrage](https://doc.rainbow.ai/) ist kostenlos. Neu abgerufene Kartenbilder zählen zum Kontingent. Die optionale Standortprognose hat einen eigenen Zeitplan.
 
@@ -135,7 +137,7 @@ Die Zeitangabe warnt bei MeteoSchweiz nach 15 Minuten und bei den übrigen Anbie
 
 Die Kachel übernimmt automatisch das helle oder dunkle Design der Symcon-Visualisierung. Massgeblich sind ausschliesslich die Hintergrund- und Textfarbe der Kachel in Symcon.
 
-Mit **OpenFreeMap – Automatisch** wechselt auch die Hintergrundkarte zwischen Positron (hell) und einer angepassten Positron-Nachtkarte mit neutralen Grautönen, hellen Ortsnamen und kontrastreichen Strassen und Landesgrenzen. Der Kartenausschnitt und das laufende Radar bleiben erhalten. Liberty, Bright, Positron, Dark und Fiord lassen sich auch fest auswählen.
+Für OpenFreeMap stehen Liberty, Bright und Positron zur Auswahl. Bisherige Einstellungen für Automatisch, Dark und Fiord verwenden Positron. Die Karte bleibt auch bei dunklen Bedienfeldern hell.
 
 Nur bei diesen Optionen lädt die Kachel [MapLibre GL JS](https://github.com/maplibre/maplibre-gl-js) und [MapLibre GL Leaflet](https://github.com/maplibre/maplibre-gl-leaflet) von unpkg.com. [OpenFreeMap](https://openfreemap.org/) liefert die Karte ohne API-Schlüssel. Bei fehlendem WebGL oder wenn der Kartenstil nicht geladen werden kann, verwendet die Kachel Street.
 

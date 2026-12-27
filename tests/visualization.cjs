@@ -6,7 +6,7 @@ const source = readFileSync(process.argv[2] || '/tmp/regenradar-test.js', 'utf8'
 function extract(start, end) { return source.slice(source.indexOf(start), source.indexOf(end, source.indexOf(start))); }
 const calls = [];
 const context = vm.createContext({
-    Math, Number, console, setTimeout:() => 1, clearTimeout() {}, wrRadarPayload:null,
+    wrRadarReady:true, wrVisible:()=>true, Math, Number, console, setTimeout:() => 1, clearTimeout() {}, wrRadarPayload:null,
     wrColors:null, wrFrames:[], wrRadarLayer:null,
     document: {visibilityState: 'hidden', getElementById() { return null; }},
     wrMap: {attributionControl: {
@@ -143,7 +143,7 @@ console.log('PASS original HTML reload behavior restored');
 // Simulate throttling and failures without making upstream requests.
 const delays = [];
 const scheduler = vm.createContext({
-    document:{visibilityState:'visible'}, setTimeout(fn,ms){delays.push(ms);return 1;},
+    wrRadarReady:true, wrVisible:()=>true, wrSlowStartUntil:0, document:{visibilityState:'visible'}, setTimeout(fn,ms){delays.push(ms);return 1;},
     clearTimeout(){}, wrRadarLayer:null, wrShowStatus(){}, wrMap:{removeLayer(){}},
     wrRadarObjectUrlCache:{}, wrRadarLoadedAtCache:{}, wrRadarLayerCache:{}
 });
@@ -192,25 +192,62 @@ console.log('PASS RainViewer rolling limit and bounded retry schedule');
     console.log('PASS damaged HDF5, placeholder, cleanup and retry');
 })().catch(error=>{console.error(error); process.exitCode=1;});
 
-const ticks = [];
+// Advance a deterministic clock through foreground/background and reconnect events.
+let clockMs = 100000, seq = 0, attempts = 0, renders = 0;
+const pending = new Map();
+function advance(ms) {
+    const end = clockMs + ms;
+    while (pending.size) {
+        const [id, task] = [...pending].sort((a,b)=>a[1].at-b[1].at)[0];
+        if (task.at > end) break;
+        pending.delete(id);
+        clockMs = task.at;
+        task.fn();
+    }
+    clockMs = end;
+}
 const timer = vm.createContext({
-    document: {visibilityState:'visible'}, wrRadarRefreshTimer:null,
-    window: {setInterval(fn,ms) { ticks.push({fn,ms}); return ticks.length; }},
-    clearInterval(id) { ticks[id-1].cancelled = true; },
-    requestAction(...args) { calls.push(args); }
+    document:{visibilityState:'visible'}, window:{}, navigator:{onLine:true}, Date:{now:()=>clockMs},
+    wrRadarRefreshTimer:null, wrRadarReady:false, wrSlowStartUntil:0, wrConfig:{},
+    setTimeout(fn,ms){pending.set(++seq,{fn,at:clockMs+ms});return seq;},
+    clearTimeout(id){pending.delete(id);}, wrStopAnimation(){}, wrMap:null, wrInitMap(){}, wrSetText(){},
+    wrRenderRadar(){renders++;}, wrPump(){},
+    requestAction(name,value){
+        assert.equal(name,'RefreshRadar'); assert.equal(value,true);
+        attempts++;
+        if(attempts===1)throw Error('disconnected');
+        if(attempts===2)return false;
+    }
 });
-vm.runInContext(extract('const WR_RADAR_REFRESH_MS', 'function wrHandleRadarVisibilityChange('), timer);
-timer.wrStartRadarRefreshTimer();
-timer.wrStartRadarRefreshTimer();
-assert.ok(ticks[0].cancelled);
-assert.equal(ticks[1].ms,60000);
-ticks[1].fn();
-assert.deepEqual(calls.at(-1),['RefreshRadar',true]);
-const beforeHidden = calls.length;
-timer.document.visibilityState='hidden';
-ticks[1].fn();
-timer.wrStartRadarRefreshTimer();
-assert.equal(calls.length,beforeHidden);
-assert.ok(ticks[1].cancelled);
-assert.equal(ticks.length,2);
-console.log('PASS visible-only 60-second timer without duplicate polling');
+vm.runInContext(extract('function wrHandlePayload(', 'function handleMessage(')
+    +extract('const WR_RADAR_REFRESH_MS','function wrPlaceControlsOnPhone('),timer);
+const sync=timer.wrHandleRadarVisibilityChange;
+const reply=()=>timer.wrHandlePayload({type:'radar',data:{frames:[]}});
+sync();advance(1200);
+timer.document.visibilityState='hidden';sync();advance(3000);
+assert.equal(attempts,0);
+timer.document.visibilityState='visible';sync();sync();advance(1999);
+assert.equal(attempts,0);
+advance(1);assert.equal(attempts,1);
+advance(4999);assert.equal(attempts,1);
+advance(1);assert.equal(attempts,2);
+advance(15000);assert.equal(attempts,3);
+assert.equal(timer.wrRadarReady,false);
+reply();assert.equal(timer.wrRadarReady,true);
+assert.equal(renders,1);
+vm.runInContext('wrInView=false',timer);sync();advance(3000);
+vm.runInContext('wrInView=true',timer);sync();advance(2000);
+assert.equal(attempts,3,'Recent radar data remains valid after resuming');
+advance(54999);assert.equal(attempts,3);
+advance(1);assert.equal(attempts,4);
+advance(15000);assert.equal(timer.wrRadarReady,false,'No reply');
+advance(5000);assert.equal(attempts,5);
+timer.navigator.onLine=false;sync();reply();advance(70000);
+assert.equal(attempts,5);
+assert.equal(timer.wrRadarReady,false);
+timer.navigator.onLine=true;sync();advance(2000);assert.equal(attempts,6);
+timer.document.visibilityState='hidden';sync();
+timer.document.visibilityState='visible';sync();advance(2500);
+assert.equal(attempts,6,'In-flight request must survive a fast resume without a duplicate');
+reply();assert.equal(pending.size,1);
+console.log('PASS delayed start, visibility, duplicate suppression, transport retries and 60-second refresh');
