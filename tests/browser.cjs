@@ -3,7 +3,7 @@
 const {readFileSync} = require('node:fs');
 (async () => {
     const source = readFileSync(process.argv[2] || '/tmp/regenradar-test.js', 'utf8');
-    const theme = source.slice(source.indexOf('function wrOpenFreeMapUrl('), source.indexOf('function wrInitMap('));
+    const theme = source.slice(source.indexOf('function wrOpenFreeMapStyle('), source.indexOf('function wrInitMap('));
     if (theme.includes('matchMedia')) throw Error('Theme must only use Symcon colors');
     const functions = source.slice(source.indexOf('function wrRadarColor('), source.indexOf('// Leaflet imageOverlay'));
     const tileFunctions = source.slice(source.indexOf('const wrPending'), source.indexOf('function wrAttachTileDebug(')) + source.slice(source.indexOf('function wrBuildRadarLayer('), source.indexOf('function wrRadarCacheKey('));
@@ -48,9 +48,17 @@ async function testTheme() {
  }
  style.setProperty('--card-color','#fff');
  const changes=[];
- wrFollowTheme(light=>changes.push(wrOpenFreeMapUrl('auto',light).split('/').pop()));
+ const day={layers:[
+  {id:'background',type:'background',paint:{'background-color':'day'}},
+  {id:'label_city',type:'symbol',layout:{'text-field':'City'},paint:{'text-color':'#000'}},
+  {id:'boundary_2',type:'line',paint:{'line-width':2}},
+  {id:'highway_major_inner',type:'line'}
+ ]};
+ const original=JSON.stringify(day);
+ wrFollowTheme(light=>changes.push(wrOpenFreeMapStyle('auto',light,day)));
+
  for(const style of ['liberty','bright','positron','dark','fiord']){
-  if(wrOpenFreeMapUrl(style,true)!==wrOpenFreeMapUrl(style,false))throw Error('Fixed style changed');
+  if(![true,false].every(light=>wrOpenFreeMapStyle(style,light)==='https://tiles.openfreemap.org/styles/'+style))throw Error('Fixed style changed');
  }
  await check(true);
  style.setProperty('--card-color','rgb(32, 40, 48)');
@@ -71,7 +79,13 @@ async function testTheme() {
  await check(false);
  style.removeProperty('--card-color');
  await check(false);
- if(changes.join()!=='positron,fiord,positron,fiord,positron,fiord')throw Error('Unexpected style changes '+changes);
+ if(changes.length!==6 || JSON.stringify(day)!==original)throw Error('Theme changes or original Positron');
+ changes.forEach((map,i)=>{
+  if(i%2===0){if(map!==day)throw Error('Day style');return;}
+  const [bg,city,border,road]=map.layers.map(layer=>layer.paint);
+  if(bg['background-color']!=='#404040'||city['text-color']!=='#ffffff'||city['text-halo-color']!=='#101010'
+   ||border['line-color']!=='#ededed'||border['line-width']!==2||road['line-color']!=='#aaaaaa')throw Error('Night style');
+ });
  if(actions.length || testReloadCount)throw Error('Theme must not reload the map');
 }
 function testProviders() {

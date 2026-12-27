@@ -135,7 +135,7 @@ Die Zeitangabe warnt bei MeteoSchweiz nach 15 Minuten und bei den übrigen Anbie
 
 Die Kachel übernimmt automatisch das helle oder dunkle Design der Symcon-Visualisierung. Massgeblich sind ausschliesslich die Hintergrund- und Textfarbe der Kachel in Symcon.
 
-Mit **OpenFreeMap – Automatisch** wechselt auch die Hintergrundkarte zwischen Positron (hell) und Fiord (dunkel). Der Kartenausschnitt und das laufende Radar bleiben erhalten. Liberty, Bright, Positron, Dark und Fiord lassen sich auch fest auswählen.
+Mit **OpenFreeMap – Automatisch** wechselt auch die Hintergrundkarte zwischen Positron (hell) und einer angepassten Positron-Nachtkarte mit neutralen Grautönen, hellen Ortsnamen und kontrastreichen Strassen und Landesgrenzen. Der Kartenausschnitt und das laufende Radar bleiben erhalten. Liberty, Bright, Positron, Dark und Fiord lassen sich auch fest auswählen.
 
 Nur bei diesen Optionen lädt die Kachel [MapLibre GL JS](https://github.com/maplibre/maplibre-gl-js) und [MapLibre GL Leaflet](https://github.com/maplibre/maplibre-gl-leaflet) von unpkg.com. [OpenFreeMap](https://openfreemap.org/) liefert die Karte ohne API-Schlüssel. Bei fehlendem WebGL oder wenn der Kartenstil nicht geladen werden kann, verwendet die Kachel Street.
 

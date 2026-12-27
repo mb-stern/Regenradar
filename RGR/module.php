@@ -1586,9 +1586,46 @@ function wrLoadMapAsset(url, css = false) {
     });
 }
 
-function wrOpenFreeMapUrl(style, light) {
-    const name = style === 'auto' ? (light ? 'positron' : 'fiord') : style;
-    return 'https://tiles.openfreemap.org/styles/' + name;
+function wrOpenFreeMapStyle(style, light, positron) {
+    if (style !== 'auto') return 'https://tiles.openfreemap.org/styles/' + style;
+    if (light) return positron;
+
+    // Nur die Farben der Basiskarte ändern. Das Original bleibt für den Tag erhalten.
+    const fills = {
+        water: '#161616', park: '#343434', landcover_wood: '#303030',
+        landuse_residential: '#505050', building: '#666666',
+        landcover_glacier: '#707070', landcover_ice_shelf: '#707070'
+    };
+    const lines = {
+        waterway: '#202020', boundary_2: '#ededed', boundary_disputed: '#ededed',
+        boundary_3: '#999999', highway_minor: '#808080', highway_path: '#747474'
+    };
+    function lineColor(id) {
+        if (id.endsWith('_casing')) return '#252525';
+        if (id.includes('motorway')) return '#cccccc';
+        if (id.includes('major')) return '#aaaaaa';
+        return lines[id] || '#686868';
+    }
+
+    const layers = positron.layers.map(layer => {
+        const {id, type} = layer;
+        const paint = {...layer.paint};
+        if (type === 'background') paint['background-color'] = '#404040';
+        if (type === 'fill') {
+            paint['fill-color'] = fills[id] || '#555555';
+            if ('fill-outline-color' in paint) paint['fill-outline-color'] = '#383838';
+        }
+        if (type === 'line') paint['line-color'] = lineColor(id);
+        if (type === 'symbol' && layer.layout?.['text-field'] && !id.includes('shield')) {
+            const place = id.startsWith('label_');
+            paint['text-color'] = place ? '#ffffff' : '#dedede';
+            paint['text-halo-color'] = '#101010';
+            paint['text-halo-width'] = place ? 2 : 1.25;
+            paint['text-halo-blur'] = 0;
+        }
+        return {...layer, paint};
+    });
+    return {...positron, layers};
 }
 
 async function wrOpenFreeMap(style, useStreet) {
@@ -1615,6 +1652,14 @@ async function wrOpenFreeMap(style, useStreet) {
         await wrLoadMapAsset('https://unpkg.com/@maplibre/maplibre-gl-leaflet@0.1.4/leaflet-maplibre-gl.js');
         if (failed) return;
 
+        let positron;
+        if (style === 'auto') {
+            const response = await fetch(wrOpenFreeMapStyle('positron'));
+            if (!response.ok) throw new Error('OpenFreeMap HTTP ' + response.status);
+            positron = await response.json();
+            if (failed) return;
+        }
+
         // Unterhalb des Leaflet-TilePane bleiben alle Radar-Ebenen sichtbar.
         const pane = wrMap.createPane('wrBase');
         pane.style.zIndex = '150';
@@ -1622,7 +1667,7 @@ async function wrOpenFreeMap(style, useStreet) {
         const light = document.getElementById('wetterradar-root').classList.contains('wr-light');
         layer = L.maplibreGL({
             pane: 'wrBase',
-            style: wrOpenFreeMapUrl(style, light),
+            style: wrOpenFreeMapStyle(style, light, positron),
             attributionControl: {customAttribution: credits}
         });
         layer.addTo(wrMap);
@@ -1631,11 +1676,7 @@ async function wrOpenFreeMap(style, useStreet) {
         gl.on('webglcontextlost', fallback);
         wrBaseLayer = layer;
         if (style === 'auto') {
-            layer.applyTheme = light => {
-                clearTimeout(timer);
-                timer = setTimeout(fallback, 20000);
-                gl.setStyle(wrOpenFreeMapUrl(style, light), {diff: false});
-            };
+            layer.applyTheme = light => gl.setStyle(wrOpenFreeMapStyle(style, light, positron));
         }
     } catch (error) {
         fallback();
