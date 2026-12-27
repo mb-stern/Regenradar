@@ -2,6 +2,9 @@
 
 class Regenradar extends IPSModuleStrict
 {
+    private const OPEN_FREE_MAP = ['liberty' => 'Liberty', 'bright' => 'Bright', 'positron' => 'Positron'];
+    private const RAINBOW_LAYER = 'precip-global';
+
     public function Create(): void
     {
         parent::Create();
@@ -20,12 +23,13 @@ class Regenradar extends IPSModuleStrict
 
         $this->RegisterPropertyString('RadarProvider', 'rainviewer');
         $this->RegisterPropertyString('RainbowApiKey', '');
+        $this->RegisterPropertyBoolean('EnableRainbowNowcast', false);
+        $this->RegisterAttributeString('RainbowUsage', '{}');
+        $this->RegisterTimer('RainbowNowcast', 0, 'RGR_UpdateNowcast($_IPS["TARGET"]);');
         $this->RegisterPropertyInteger('RainbowForecastHours', 1);
-        $this->RegisterPropertyInteger('RadarRefreshSeconds', 600);
         $this->RegisterPropertyBoolean('EnableAutoplay', false);
         $this->RegisterPropertyBoolean('ShowTileDebug', false);
         $this->RegisterPropertyInteger('Zoom', 7);
-        $this->RegisterPropertyString('Theme', 'dark');
         $this->RegisterPropertyString('MapStyle', 'street');
 
         // Gemerkte Variablen, auf deren VM_UPDATE die Wetter-/Forecast-Anzeige sofort aktualisiert wird.
@@ -49,13 +53,19 @@ class Regenradar extends IPSModuleStrict
             if (str_starts_with($name, 'PNG.')) $this->SetBuffer($name, '');
         }
         $this->SetBuffer('RadarMetadata', '');
+        $this->SetBuffer('RainbowPause', '');
+        $this->SetBuffer('RainbowErrorSnapshot', '');
+        $this->SetBuffer('RainbowErrorBilder', '');
+        if (!$this->ReadPropertyBoolean('EnableRainbowNowcast')) $this->SetBuffer('RainbowErrorStandort', '');
         // Bisher enthielt die Signatur unter Umständen die vollständige Tile-URL.
         $this->WriteAttributeString('LastRadarFrameSignature', '');
         // Wetter- und Forecast-Variablen überwachen: bei VM_UPDATE sofort nur die Wetterdaten neu senden.
         $this->RefreshWeatherWatchRegistrations();
+        $this->ConfigureNowcast();
+        $this->UpdateFormField('RainbowUsageInfo', 'caption', $this->RainbowUsageLabel());
 
         // Bei jeder Konfigurationsänderung das komplette HTML neu laden,
-        // damit Theme, Kartenstil, Provider, Zoom, API-Key usw. sofort übernommen werden.
+        // damit Kartenstil, Provider, Zoom, API-Key usw. sofort übernommen werden.
         $this->ReloadHtml();
     }
 
@@ -184,7 +194,8 @@ class Regenradar extends IPSModuleStrict
                                 ['caption' => '4 Stunden', 'value' => 4],
                             ],
                         ],
-                        ['type' => 'NumberSpinner', 'name' => 'RadarRefreshSeconds', 'caption' => 'Radar-Abrufintervall (Sekunden, höchstens Providerintervall)', 'minimum' => 60],
+                        ['type' => 'CheckBox', 'name' => 'EnableRainbowNowcast', 'caption' => 'Rainbow-Standortprognose und Variablen aktivieren (auch bei geschlossener Kachel)'],
+                        ['type' => 'Label', 'name' => 'RainbowUsageInfo', 'caption' => $this->RainbowUsageLabel()],
                         ['type' => 'CheckBox', 'name' => 'EnableAutoplay', 'caption' => 'Autoplay aktivieren'],
                         ['type' => 'CheckBox', 'name' => 'ShowTileDebug', 'caption' => 'Tile-Debug im HTML anzeigen'],
                     ],
@@ -197,17 +208,9 @@ class Regenradar extends IPSModuleStrict
                         ['type' => 'NumberSpinner', 'name' => 'Zoom', 'caption' => 'Start-Zoom', 'minimum' => 1, 'maximum' => 18],
                         [
                             'type' => 'Select',
-                            'name' => 'Theme',
-                            'caption' => 'Theme',
-                            'options' => [
-                                ['caption' => 'Dunkel', 'value' => 'dark'],
-                                ['caption' => 'Hell', 'value' => 'light'],
-                            ],
-                        ],
-                        [
-                            'type' => 'Select',
                             'name' => 'MapStyle',
                             'caption' => 'Kartenstil',
+                            'value' => $this->SelectedMapStyle(),
                             'options' => [
                                 ['caption' => 'Street', 'value' => 'street'],
                                 ['caption' => 'Topo', 'value' => 'topo'],
@@ -216,17 +219,16 @@ class Regenradar extends IPSModuleStrict
                                 ['caption' => 'HOT', 'value' => 'hot'],
                                 ['caption' => 'OSM FR', 'value' => 'osmfr'],
                                 ['caption' => 'OpenTopo', 'value' => 'opentopo'],
+                                ...array_map(static fn(string $id): array => [
+                                    'caption' => 'OpenFreeMap – ' . self::OPEN_FREE_MAP[$id],
+                                    'value' => 'ofm-' . $id
+                                ], array_keys(self::OPEN_FREE_MAP)),
                             ],
                         ],
                     ],
                 ],
             ],
             'actions' => [
-                [
-                    'type' => 'Button',
-                    'caption' => 'Rainbow-Verbindung prüfen',
-                    'onClick' => 'echo RGR_CheckRainbowConnection($id);',
-                ],
                 [
                     'type'  => 'RowLayout',
                     'items' => [
@@ -762,7 +764,8 @@ let wrFrames = [];
 let wrFrameIndex = 0;
 let wrAnimationTimer = null;
 let wrRadarRefreshTimer = null;
-let wrLastRadarRequestAt = 0;
+let wrRadarReady = false;
+let wrSlowStartUntil = 0;
 let wrRadarLayerCache = {};
 let wrRadarObjectUrlCache = {};
 let wrRadarLoadedAtCache = {};
@@ -825,6 +828,7 @@ function wrShowForecastTooltip(entry, f) {
 
 let wrLastImage = null;
 let wrMetadataFailed = false;
+let wrMetadataError = '';
 
 function wrFrameTime(frame) {
     if (!frame || !frame.time) return 'Keine Radarframes';
@@ -848,7 +852,9 @@ function wrKeepImage(layer, frame) {
 function wrShowStatus(layer, frame) {
     const fallback = wrLastImage && !wrLastImage.layer.wrDisposed ? ' · ' + wrFrameTime(wrLastImage.frame) : '';
     let label = wrFrameTime(frame);
-    if (layer.wrLoadError) label = (layer.wrController ? 'Radarbild nicht erreichbar' : 'Radartiles nicht erreichbar') + fallback;
+    if (wrMetadataError) label = wrMetadataError;
+    else if (layer.wrErrorMessage) label = layer.wrErrorMessage;
+    else if (layer.wrLoadError) label = (layer.wrController ? 'Radarbild nicht erreichbar' : 'Radartiles nicht erreichbar') + fallback;
     else if (layer.wrLoading && wrRadarPayload.provider === 'meteoswiss') label = 'Lädt…' + fallback;
     else if (layer.wrLoading && wrPauseUntil > Date.now()) label = 'Anfragelimit · Pause';
     else if (layer.wrLoading && wrRequests.length >= 90 && wrJobs.length) label = 'Lädt… · ' + label;
@@ -913,6 +919,7 @@ const wrJobs = [];
 const wrRetries = new Map();
 let wrActive = 0;
 let wrPauseUntil = 0;
+let wrTransportUntil = 0;
 let wrWake = null;
 let wrSerial = 0;
 const wrClient = Math.random().toString(36).slice(2);
@@ -932,7 +939,9 @@ function wrRequestRainbow(frame, coords, signal) {
             signal.removeEventListener('abort', cancel);
         }
         function cancel() {
+            if (!wrPending.has(id)) return;
             cleanup();
+            if (!signal.aborted) wrTransportUntil = Date.now() + 5000;
             reject(new Error('Rainbow-Anfrage abgebrochen'));
         }
         signal.addEventListener('abort', cancel, {once:true});
@@ -945,7 +954,7 @@ function wrRequestRainbow(frame, coords, signal) {
                 id, snapshot:frame.snapshot, offset:frame.offset, z:coords.z, x:coords.x, y:coords.y
             }));
             if (result === false) cancel();
-            else Promise.resolve(result).catch(cancel);
+            else Promise.resolve(result).then(value => { if (value === false) cancel(); }, cancel);
         } catch (e) { cancel(); }
     });
 }
@@ -961,7 +970,11 @@ async function wrFetchTile(job) {
             wrPauseUntil = Date.now() + 60000;
             if (wrRadarLayer && !job.disposed) wrShowStatus(wrRadarLayer, frame);
         }
-        if (response.status !== 200) throw new Error('HTTP ' + response.status);
+        if (response.status !== 200) {
+            const error = new Error('HTTP ' + response.status);
+            if (!url) error.rainbowMessage = response.message;
+            throw error;
+        }
         const src = url ? await response.blob() : 'data:image/png;base64,' + response.png;
         if (!job.disposed) {
             wrImages.set(key, src);
@@ -988,13 +1001,14 @@ function wrUseImage(job, src) {
 
 function wrPump() {
     clearTimeout(wrWake);
-    if (document.visibilityState === 'hidden') return;
-    while (wrActive < 4 && wrJobs.length) {
+    if (!wrRadarReady || !wrVisible()) return;
+    const limit = Date.now() < wrSlowStartUntil ? 1 : 4;
+    while (wrActive < limit && wrJobs.length) {
         const job = wrJobs[0];
         if (job.disposed) { wrJobs.shift(); continue; }
         const now = Date.now();
         while (wrRequests.length && wrRequests[0] <= now - 60000) wrRequests.shift();
-        const wait = Math.max(wrPauseUntil, job.url && wrRequests.length >= 90 ? wrRequests[0] + 60000 : 0) - now;
+        const wait = Math.max(wrPauseUntil, job.url ? 0 : wrTransportUntil, job.url && wrRequests.length >= 90 ? wrRequests[0] + 60000 : 0) - now;
         if (wait > 0) {
             if (wrRadarLayer) wrShowStatus(wrRadarLayer, job.frame);
             wrWake = setTimeout(wrPump, wait);
@@ -1042,7 +1056,7 @@ function wrRetry(layer, frame, key) {
     const delay = Math.max([5000, 15000, 60000][attempt], wrPauseUntil - Date.now());
     layer.wrRetryTimer = setTimeout(() => {
         layer.wrRetryTimer = null;
-        if (wrRadarLayer !== layer || !layer.wrLoadError || document.visibilityState !== 'visible') return;
+        if (wrRadarLayer !== layer || !layer.wrLoadError || !wrRadarReady || !wrVisible()) return;
         wrRetries.set(key, attempt + 1);
         wrDisposeLayer(key, layer);
         wrShowFrame(wrFrameIndex);
@@ -1098,7 +1112,7 @@ function wrAttachTileDebug(layer, frame, layerType, cacheKey) {
         layer.on('error', () => { stats.errors++; complete(true); });
         return layer;
     }
-    const failedTiles = new Set();
+    const failedTiles = new Map();
     const tileKey = event => event && event.coords
         ? [event.coords.z, event.coords.x, event.coords.y].join('/') : 'unknown';
     layer.on('tileloadstart', () => {
@@ -1108,14 +1122,18 @@ function wrAttachTileDebug(layer, frame, layerType, cacheKey) {
         display();
     });
     function clearFailure(event) {
-        failedTiles.delete(tileKey(event));
+        if (failedTiles.delete(tileKey(event))) updateFailure();
+    }
+    function updateFailure() {
         layer.wrLoadError = failedTiles.size > 0;
+        layer.wrErrorMessage = Array.from(failedTiles.values()).find(Boolean) || '';
+        if (wrRadarLayer === layer && !layer.wrDisposed) wrShowStatus(layer, frame);
     }
     layer.on('tileload', event => { clearFailure(event); stats.loaded++; display(); });
     layer.on('tileunload', clearFailure);
     layer.on('tileerror', event => {
-        failedTiles.add(tileKey(event));
-        layer.wrLoadError = true;
+        failedTiles.set(tileKey(event), event.error?.rainbowMessage);
+        updateFailure();
         stats.errors++;
         display();
     });
@@ -1218,8 +1236,10 @@ function wrMeteoswissLatitude(row, height, south, north) {
 }
 
 async function wrBuildMeteoswissImage(frame, layer, cacheKey) {
+    if (!wrRadarReady || !wrVisible()) throw new Error('Radar pausiert');
     const Module = await wrGetH5Module();
     if (layer.wrDisposed) return;
+    if (!wrRadarReady || !wrVisible()) throw new Error('Radar pausiert');
     const controller = layer.wrController;
     const timer = setTimeout(() => controller.abort(), 15000);
     let bytes;
@@ -1327,7 +1347,7 @@ function wrPruneRadarLayerCache(validKeys) {
 }
 
 function wrShowFrame(index) {
-    if (!wrMap || !wrFrames.length) return;
+    if (!wrRadarReady || !wrVisible() || !wrMap || !wrFrames.length) return;
     index = wrWrapFrameIndex(index);
     const frame = wrFrames[index];
     const key = wrRadarCacheKey(frame);
@@ -1496,7 +1516,7 @@ function wrRenderLegend(legend) {
                 providerSelect.disabled = false;
                 providerSelect.value = currentProvider;
                 wrStartRadarRefreshTimer();
-                if (wasPlaying && document.visibilityState === 'visible') wrPlayAnimation();
+                if (wasPlaying && wrVisible()) wrPlayAnimation();
                 wrSetText('wr-frame-time', 'Anbieterwechsel fehlgeschlagen');
             }
             try {
@@ -1559,14 +1579,105 @@ function wrRenderWeather(payload) {
     wrRenderForecast(payload.forecast || []);
 }
 
+function wrLoadMapAsset(url, css = false) {
+    return new Promise((resolve, reject) => {
+        const asset = document.createElement(css ? 'link' : 'script');
+        if (css) {
+            asset.rel = 'stylesheet';
+            asset.href = url;
+        } else {
+            asset.src = url;
+        }
+        asset.onload = resolve;
+        asset.onerror = () => reject(new Error(url));
+        document.head.appendChild(asset);
+    });
+}
+
+async function wrOpenFreeMap(style, useStreet) {
+    const dist = 'https://unpkg.com/maplibre-gl@5.15.0/dist/maplibre-gl';
+    const credits = '<a href="https://openfreemap.org/">OpenFreeMap</a> © <a href="https://openmaptiles.org/">OpenMapTiles</a> Data from <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>';
+    let layer, gl, timer, failed = false;
+
+    function fallback() {
+        if (failed) return;
+        failed = true;
+        clearTimeout(timer);
+        if (layer && wrMap.hasLayer(layer)) {
+            // Bei fehlendem WebGL kann der Konstruktor vor der Initialisierung abbrechen.
+            if (!gl) layer.onRemove = () => wrMap.getPane('wrBase').replaceChildren();
+            wrMap.removeLayer(layer);
+        }
+        useStreet();
+    }
+
+    try {
+        timer = setTimeout(fallback, 20000);
+        await Promise.all([wrLoadMapAsset(dist + '.css', true), wrLoadMapAsset(dist + '.js')]);
+        if (failed) return;
+        await wrLoadMapAsset('https://unpkg.com/@maplibre/maplibre-gl-leaflet@0.1.4/leaflet-maplibre-gl.js');
+        if (failed) return;
+
+        // Unterhalb des Leaflet-TilePane bleiben alle Radar-Ebenen sichtbar.
+        const pane = wrMap.createPane('wrBase');
+        pane.style.zIndex = '150';
+        pane.style.pointerEvents = 'none';
+        layer = L.maplibreGL({
+            pane: 'wrBase',
+            style: 'https://tiles.openfreemap.org/styles/' + style,
+            attributionControl: {customAttribution: credits}
+        });
+        layer.addTo(wrMap);
+        gl = layer.getMaplibreMap();
+        gl.on('style.load', () => clearTimeout(timer));
+        gl.on('webglcontextlost', fallback);
+        wrBaseLayer = layer;
+    } catch (error) {
+        fallback();
+    }
+}
+
+function wrFollowTheme() {
+    const root = document.getElementById('wetterradar-root');
+    if (!root) return;
+
+    // Der Browser löst auch Hexfarben und verschachtelte CSS-Variablen auf.
+    const probe = document.createElement('span');
+    probe.style.cssText = 'display:none;background-color:var(--card-color,transparent);color:var(--content-color,transparent)';
+    root.appendChild(probe);
+
+    function isLight(color) {
+        if (!color.startsWith('rgb')) return null;
+        const channels = color.match(/[0-9.]+/g);
+        if (!channels || channels.length < 3 || Number(channels[3]) === 0) return null;
+        const [r, g, b] = channels.map(Number);
+        return 0.299 * r + 0.587 * g + 0.114 * b >= 128;
+    }
+
+    function update() {
+        const style = getComputedStyle(probe);
+        const background = isLight(style.backgroundColor);
+        const text = isLight(style.color);
+        if (background === null && text === null) return;
+        const light = background ?? !text;
+        if (root.classList.contains('wr-light') === light) return;
+        root.classList.toggle('wr-light', light);
+    }
+
+    const observer = new MutationObserver(update);
+    for (const element of [document.documentElement, document.body]) {
+        observer.observe(element, {attributes:true});
+    }
+    observer.observe(document.head, {childList:true, characterData:true, subtree:true, attributes:true});
+    document.addEventListener('visibilitychange', update);
+    update();
+}
+
 function wrInitMap(config) {
     if (!config || wrMap) return;
 
     wrRenderLegend(config.legend || null);
     wrSetTileDebugVisible();
-
-    const root = document.getElementById('wetterradar-root');
-    if (root) root.classList.toggle('wr-light', config.theme === 'light');
 
     wrMap = L.map('map', {
         zoomControl: true,
@@ -1585,13 +1696,18 @@ function wrInitMap(config) {
         options.subdomains = config.mapSubdomains;
     }
 
-    wrBaseLayer = L.tileLayer(config.mapTileUrl, options).addTo(wrMap);
+    function useRaster() {
+        wrBaseLayer = L.tileLayer(config.mapTileUrl, options).addTo(wrMap);
+    }
+    if (config.openFreeMapStyle) wrOpenFreeMap(config.openFreeMapStyle, useRaster);
+    else useRaster();
     L.marker([config.lat, config.lon]).addTo(wrMap).bindPopup('Standort');
 }
 
 function wrRenderRadar(payload) {
     if (!payload || !wrMap) return;
     wrMetadataFailed = !Array.isArray(payload.frames) || !payload.frames.length;
+    wrMetadataError = wrMetadataFailed && payload.provider === 'rainbow' ? payload.error || '' : '';
     if (wrMetadataFailed && wrRadarPayload && wrRadarPayload.provider === payload.provider && wrFrames.length) {
         if (wrRadarLayer) wrShowStatus(wrRadarLayer, wrFrames[wrFrameIndex]);
         return;
@@ -1680,18 +1796,23 @@ function wrHandlePayload(payload) {
             return;
         } catch (e) {
             if (payload.data) {
-                wrInitMap(payload.data.config);
                 wrRenderWeather(payload.data.weather);
-                wrRenderRadar(payload.data.radar);
+                wrHandlePayload({type:'radar', data:payload.data.radar});
             }
             return;
         }
     }
 
     if (payload.type === 'init') {
-        wrInitMap(payload.data.config);
         wrRenderWeather(payload.data.weather);
-        wrRenderRadar(payload.data.radar);
+        // Symcon kann älteres HTML wiederverwenden. Nur frische Metadaten übernehmen.
+        const radar = payload.data.radar;
+        const updated = Number(radar?.updatedAt) * 1000;
+        const age = Date.now() - updated;
+        if (radar?.frames?.length && age >= 0 && age < WR_RADAR_REFRESH_MS) {
+            wrLatestRadar = radar;
+            wrLastReply = updated;
+        }
         return;
     }
 
@@ -1701,7 +1822,10 @@ function wrHandlePayload(payload) {
     }
 
     if (payload.type === 'radar') {
-        wrRenderRadar(payload.data);
+        wrLatestRadar = payload.data;
+        wrLastReply = Date.now();
+        wrReplyDeadline = 0;
+        wrUseRadarReply();
         return;
     }
 }
@@ -1716,30 +1840,90 @@ function handleMessage(message) {
 }
 
 
-function wrGetRadarRefreshMilliseconds() {
-    const seconds=Math.max(60,Number(wrConfig&&wrConfig.radarRefreshSeconds)||600);
-    return seconds*1000;
+const WR_RADAR_REFRESH_MS = 60000;
+let wrInView = !('IntersectionObserver' in window);
+let wrPageHidden = false;
+let wrStarted = false;
+let wrRefreshRequest = null;
+let wrReplyDeadline = 0;
+let wrFailures = 0;
+let wrLastReply = null;
+let wrLatestRadar = null;
+
+function wrVisible() {
+    return wrInView && !wrPageHidden && document.visibilityState === 'visible' && navigator.onLine !== false;
 }
-function wrStartRadarRefreshTimer(){
-    wrStopRadarRefreshTimer();
-    if(document.visibilityState!=='visible') return;
-    wrRadarRefreshTimer=window.setInterval(function(){
-        if(document.visibilityState==='visible'){requestAction('RefreshRadar',true);}
-    },wrGetRadarRefreshMilliseconds());
+
+function wrStopRadarRefreshTimer() {
+    clearTimeout(wrRadarRefreshTimer);
+    wrRadarRefreshTimer = null;
+    wrRefreshRequest = null;
+    wrStarted = false;
+    wrRadarReady = false;
 }
-function wrStopRadarRefreshTimer(){
-    if(wrRadarRefreshTimer!==null){clearInterval(wrRadarRefreshTimer);wrRadarRefreshTimer=null;}
+
+function wrScheduleRefresh(delay) {
+    clearTimeout(wrRadarRefreshTimer);
+    wrRadarRefreshTimer = setTimeout(wrRefreshRadar, delay);
 }
-function wrHandleRadarVisibilityChange(){
-    if(document.visibilityState==='visible'){
-        wrPump();
-        requestAction('RefreshRadar',true);
-        wrStartRadarRefreshTimer();
-    }else{
+
+function wrRefreshRadar() {
+    if (!wrStarted || !wrVisible() || wrRefreshRequest) return;
+    // Beim schnellen Wiederöffnen kann die vorherige Antwort noch unterwegs sein.
+    if (Date.now() < wrReplyDeadline) {
+        wrScheduleRefresh(wrReplyDeadline - Date.now());
+        return;
+    }
+    const request = {};
+    wrRefreshRequest = request;
+    wrReplyDeadline = Date.now() + 15000;
+    function failed() {
+        if (wrRefreshRequest !== request) return;
+        wrRefreshRequest = null;
+        wrReplyDeadline = 0;
+        wrRadarReady = false;
+        wrStopAnimation();
+        wrSetText('wr-frame-time', 'Verbindung unterbrochen · neuer Versuch…');
+        wrScheduleRefresh([5000, 15000][wrFailures++] || WR_RADAR_REFRESH_MS);
+    }
+    // Symcon sendet die Radarantwort separat über handleMessage.
+    wrRadarRefreshTimer = setTimeout(failed, 15000);
+    try {
+        const result = requestAction('RefreshRadar', true);
+        if (result === false) failed();
+        else Promise.resolve(result).then(value => { if (value === false) failed(); }, failed);
+    } catch (error) { failed(); }
+}
+
+function wrUseRadarReply() {
+    if (!wrStarted || !wrVisible()) return;
+    wrRefreshRequest = null;
+    wrFailures = 0;
+    if (!wrRadarReady) wrSlowStartUntil = Date.now() + 3000;
+    wrRadarReady = true;
+    wrScheduleRefresh(Math.max(0, WR_RADAR_REFRESH_MS - (Date.now() - wrLastReply)));
+    wrRenderRadar(wrLatestRadar);
+    wrPump();
+}
+
+function wrStartRadarRefreshTimer() {
+    if (!wrVisible() || wrStarted || wrRadarRefreshTimer !== null) return;
+    wrStarted = true;
+    wrInitMap(wrConfig);
+    if (wrMap) wrMap.invalidateSize();
+    const age = Date.now() - wrLastReply;
+    if (wrLastReply !== null && age >= 0 && age < WR_RADAR_REFRESH_MS) wrUseRadarReply();
+    else wrRefreshRadar();
+}
+
+function wrHandleRadarVisibilityChange() {
+    if (wrVisible()) wrStartRadarRefreshTimer();
+    else {
         wrStopRadarRefreshTimer();
         wrStopAnimation();
     }
 }
+
 function wrPlaceControlsOnPhone() {
     const root = document.getElementById('wetterradar-root');
     const controls = document.getElementById('wr-controls');
@@ -1855,40 +2039,281 @@ function wrPlaceControlsOnPhone() {
 }
 
 
+wrFollowTheme();
 wrSetupControls();
 wrHandlePayload(WR_INITIAL);
 wrPlaceControlsOnPhone();
 
-// WR_INITIAL kann von IP-Symcon aus einem bereits erzeugten HTML stammen.
-// Deshalb beim tatsächlichen Öffnen der sichtbaren Visualisierung immer
-// einmal aktuelle Radar-Metadaten anfordern. Danach läuft der normale Rhythmus.
-wrLastRadarRequestAt = 0;
-
 setInterval(() => {
-    if (document.visibilityState === 'visible' && wrRadarLayer && wrFrames.length) {
+    if (wrRadarReady && wrVisible() && wrRadarLayer && wrFrames.length) {
         wrShowStatus(wrRadarLayer, wrFrames[wrFrameIndex]);
     }
 }, 30000);
 document.addEventListener('visibilitychange', wrHandleRadarVisibilityChange);
-window.addEventListener('pagehide', function() {
-    wrStopRadarRefreshTimer();
-    wrStopAnimation();
+window.addEventListener('offline', wrHandleRadarVisibilityChange);
+window.addEventListener('online', wrHandleRadarVisibilityChange);
+window.addEventListener('pagehide', () => {
+    wrPageHidden = true;
+    wrHandleRadarVisibilityChange();
 });
-window.addEventListener('beforeunload', function() {
-    wrStopRadarRefreshTimer();
-    wrStopAnimation();
+window.addEventListener('pageshow', () => {
+    wrPageHidden = false;
+    wrHandleRadarVisibilityChange();
 });
-
-if (document.visibilityState === 'visible') {
-    requestAction('RefreshRadar', true);
-    wrStartRadarRefreshTimer();
+if ('IntersectionObserver' in window) {
+    const observer = new IntersectionObserver(entries => {
+        wrInView = entries[entries.length - 1].isIntersecting;
+        wrHandleRadarVisibilityChange();
+    });
+    observer.observe(document.getElementById('wetterradar-root'));
 }
+wrHandleRadarVisibilityChange();
 
-setTimeout(function() {
-    if (wrMap) wrMap.invalidateSize();
-}, 250);
 </script>
 HTML;
+    }
+
+    // Zählt nur tatsächlich gesendete Anfragen dieser Instanz, ohne Cachetreffer.
+    private function RainbowUsage(): array
+    {
+        $month = date('Y-m');
+        $usage = json_decode($this->ReadAttributeString('RainbowUsage'), true);
+        return ($usage['month'] ?? '') === $month ? $usage : [
+            'month' => $month, 'tiles' => 0, 'snapshots' => 0, 'nowcasts' => 0
+        ];
+    }
+
+    private function RainbowUsageLabel(): string
+    {
+        $usage = $this->RainbowUsage();
+        $lines = [sprintf(
+            'Rainbow-Abrufe dieser Instanz im Monat %s · Bilder %d · Standort %d · Snapshots %d',
+            $usage['month'], $usage['tiles'], $usage['nowcasts'], $usage['snapshots']
+        )];
+        if (trim($this->ReadPropertyString('RainbowApiKey')) === '') {
+            if ($this->ReadPropertyString('RadarProvider') === 'rainbow' || $this->ReadPropertyBoolean('EnableRainbowNowcast')) {
+                $lines[] = 'Rainbow: API-Schlüssel fehlt';
+            }
+            return implode("\n", $lines);
+        }
+        foreach (['Snapshot', 'Bilder', 'Standort'] as $source) {
+            $message = $this->GetBuffer('RainbowError' . $source);
+            if ($message !== '') $lines[] = $source . ': ' . $message;
+        }
+        return implode("\n", $lines);
+    }
+
+    private function RainbowAccessError(string $source, array $response): string
+    {
+        // Nur eigene Texte an die Visualisierung senden, niemals die API-Antwort.
+        $message = match ($response['status']) {
+            401 => 'Rainbow: API-Schlüssel ungültig',
+            403 => 'Rainbow: Zugriff verweigert – Tarif prüfen',
+            429 => str_contains(strtolower($response['body']), 'quota_exceeded')
+                ? 'Rainbow: Monatskontingent erschöpft'
+                : 'Rainbow: Anfragelimit erreicht',
+            default => ''
+        };
+        $name = 'RainbowError' . $source;
+        if ($this->GetBuffer($name) !== $message) {
+            $this->SetBuffer($name, $message);
+            $this->UpdateFormField('RainbowUsageInfo', 'caption', $this->RainbowUsageLabel());
+        }
+        return $message;
+    }
+
+    private function CountRainbowRequest(string $type): void
+    {
+        $lock = 'RGR.Usage.' . $this->InstanceID;
+        if (!IPS_SemaphoreEnter($lock, 2000)) return;
+        try {
+            $usage = $this->RainbowUsage();
+            $usage[$type]++;
+            $this->WriteAttributeString('RainbowUsage', json_encode($usage, JSON_THROW_ON_ERROR));
+        } finally {
+            IPS_SemaphoreLeave($lock);
+        }
+    }
+
+    private function ConfigureNowcast(): void
+    {
+        $this->SetTimerInterval('RainbowNowcast', 0);
+        if (!$this->ReadPropertyBoolean('EnableRainbowNowcast')) {
+            $this->SetBuffer('PointForecast', '');
+            if (@$this->GetIDForIdent('ForecastValid')) {
+                $this->SetValue('ForecastValid', false);
+                $this->SetValue('ForecastStatus', 'Deaktiviert');
+            }
+            return;
+        }
+
+        $this->RegisterVariableBoolean('ForecastValid', 'Prognose gültig', '', 10);
+        $this->RegisterVariableString('ForecastStatus', 'Prognosestatus', '', 20);
+        $this->RegisterVariableBoolean('RainNow', 'Regen aktuell', '', 30);
+        $this->RegisterVariableInteger('RainStart', 'Regenbeginn', '~UnixTimestamp', 40);
+        $this->RegisterVariableInteger('RainIn', 'Regen in Minuten', '', 50);
+        $this->RegisterVariableInteger('RainEnd', 'Regenende', '~UnixTimestamp', 60);
+        $this->RegisterVariableInteger('RainDuration', 'Regendauer in Minuten', '', 70);
+        $this->RegisterVariableFloat('PrecipMax', 'Max. Niederschlagsintensität (mm/h)', '', 80);
+        $this->RegisterVariableFloat('PrecipAmount', 'Erwarteter Niederschlag (mm)', '', 90);
+        $this->RegisterVariableString('PrecipType', 'Niederschlagsart', '', 100);
+        $this->RegisterVariableInteger('ForecastUpdated', 'Letzter Prognoseabruf', '~UnixTimestamp', 110);
+        $this->RegisterVariableInteger('ForecastUntil', 'Prognose bis', '~UnixTimestamp', 120);
+        $this->ForecastUnavailable('Warte auf Prognose');
+        $this->SetTimerInterval('RainbowNowcast', 1000);
+    }
+
+    public function UpdateNowcast(): void
+    {
+        if (!$this->ReadPropertyBoolean('EnableRainbowNowcast')) return;
+        $lock = 'RGR.Nowcast.' . $this->InstanceID;
+        if (!IPS_SemaphoreEnter($lock, 1)) return;
+        try {
+            $this->SetTimerInterval('RainbowNowcast', 60000);
+            $this->RefreshPointForecast();
+        } finally {
+            IPS_SemaphoreLeave($lock);
+        }
+    }
+
+    private function ForecastUnavailable(string $reason): void
+    {
+        // Letzte Messwerte erhalten. Ein Fehler ist keine Trockenmeldung.
+        if ($this->GetValue('ForecastValid')) $this->SetValue('ForecastValid', false);
+        if ($this->GetValue('ForecastStatus') !== $reason) $this->SetValue('ForecastStatus', $reason);
+    }
+
+    private function RefreshPointForecast(): void
+    {
+        $key = trim($this->ReadPropertyString('RainbowApiKey'));
+        if ($key === '') {
+            $this->ForecastUnavailable('Rainbow API-Key fehlt');
+            return;
+        }
+        [$lat, $lon] = $this->GetLocation();
+        if (!$this->HasValidCoordinates(['latitude' => $lat, 'longitude' => $lon])) {
+            $this->ForecastUnavailable('Standort fehlt');
+            return;
+        }
+        $point = sprintf('%.6F/%.6F', $lon, $lat);
+        $source = hash('sha256', $point . '|' . $key);
+        $now = time();
+        $cache = json_decode($this->GetBuffer('PointForecast'), true);
+        if (($cache['source'] ?? '') !== $source) $cache = [];
+        if (($cache['next'] ?? 0) <= $now) {
+            $this->CountRainbowRequest('nowcasts');
+            $response = $this->HttpGetResult(
+                'https://api.rainbow.ai/nowcast/v1/' . self::RAINBOW_LAYER . '/' . $point,
+                ['Ocp-Apim-Subscription-Key: ' . $key], 10
+            );
+            if (!$this->ReadPropertyBoolean('EnableRainbowNowcast')) return;
+            $status = $response['status'];
+            $accessError = $this->RainbowAccessError('Standort', $response);
+            $data = json_decode($response['body'], true);
+            $rows = $status === 200 && !$response['error'] ? $this->ForecastRows($data['forecast'] ?? null, $now) : [];
+            if (!$rows) {
+                $cache = [
+                    'source' => $source,
+                    'error' => $accessError ?: match ($status) {
+                        200 => 'Prognosedaten unvollständig',
+                        0 => 'Rainbow nicht erreichbar',
+                        default => 'Prognose nicht verfügbar (HTTP ' . $status . ')'
+                    },
+                    'next' => $now + (in_array($status, [401, 403, 429], true) ? 3600 : 300)
+                ];
+            } else {
+                $ongoing = !empty($cache['rows']) && $this->GetValue('RainNow') &&
+                    $this->GetValue('ForecastUntil') > $now && (!$this->GetValue('RainEnd') || $this->GetValue('RainEnd') > $now);
+                $cache = ['source' => $source, 'rows' => $rows, 'first' => $ongoing ? $this->GetValue('RainStart') : 0,
+                    'next' => $this->NextForecastRequest($rows, $now)];
+                $this->SetValue('ForecastUpdated', $now);
+            }
+            $this->SetBuffer('PointForecast', json_encode($cache, JSON_THROW_ON_ERROR));
+        }
+        if (isset($cache['error'])) {
+            $this->ForecastUnavailable($cache['error']);
+            return;
+        }
+        $result = $this->ForecastValues($cache['rows'], $now);
+        if (!$result) {
+            $this->ForecastUnavailable('Prognose abgelaufen');
+            return;
+        }
+        if ($result['RainNow'] && $cache['first'] && $result['RainStart'] === $cache['rows'][0][0]) {
+            $result['RainStart'] = $cache['first'];
+        }
+        foreach ($result as $ident => $value) {
+            if ($this->GetValue($ident) !== $value) $this->SetValue($ident, $value);
+        }
+        if (!$this->GetValue('ForecastValid')) {
+            $this->SetValue('ForecastStatus', 'Aktuell');
+            $this->SetValue('ForecastValid', true);
+        }
+    }
+
+    // Kompakte, lückenlose Minutenreihe. Keine Koordinaten oder Schlüssel im Puffer.
+    private function ForecastRows(mixed $items, int $now): array
+    {
+        if (!is_array($items) || !$items || count($items) > 241) return [];
+        $rows = [];
+        $previous = null;
+        foreach ($items as $item) {
+            $start = $item['timestampBegin'] ?? null;
+            $end = $item['timestampEnd'] ?? null;
+            $rate = $item['precipRate'] ?? null;
+            $type = $item['precipType'] ?? null;
+            if (!is_int($start) || !is_int($end) || $end <= $start || $end > $now + 14460 ||
+                ($previous !== null && $previous !== $start) || !is_numeric($rate) ||
+                !is_finite((float) $rate) || $rate < 0 ||
+                !in_array($type, ['rain', 'mixed', 'snow', 'no_precipitation'], true)) return [];
+            $previous = $end;
+            if ($end > $now) $rows[] = [$start, $end, (float) $rate, $type];
+        }
+        return $rows && $rows[0][0] <= $now ? $rows : [];
+    }
+
+    private function NextForecastRequest(array $rows, int $now): int
+    {
+        $delay = 1800;
+        foreach ($rows as [$start, $end, $rate, $type]) {
+            if ($rate > 0 && $type !== 'no_precipitation') {
+                $delay = $start <= $now + 1800 ? 300 : 900;
+                break;
+            }
+        }
+        return min($now + $delay, $rows[count($rows) - 1][1]);
+    }
+
+    private function ForecastValues(array $rows, int $now): array
+    {
+        $begin = $end = 0;
+        $peak = $amount = 0.0;
+        $kind = 'Kein Niederschlag';
+        $types = ['rain' => 'Regen', 'mixed' => 'Mischregen', 'snow' => 'Schnee'];
+        $until = $rows[count($rows) - 1][1];
+        if ($until <= $now || $rows[0][0] > $now) return [];
+        $run = 0;
+        foreach ($rows as [$from, $to, $rate, $type]) {
+            $wet = $rate > 0 && isset($types[$type]);
+            $rain = $wet && ($type === 'rain' || $type === 'mixed');
+            $run = $rain ? ($run ?: $from) : 0;
+            if ($to <= $now) continue;
+            if ($wet) {
+                if ($kind === 'Kein Niederschlag') $kind = $types[$type];
+                $peak = max($peak, $rate);
+                $amount += $rate * ($to - max($from, $now)) / 3600;
+            }
+            if (!$begin && $rain) $begin = $run;
+            if ($begin && !$end && !$rain) $end = $from;
+        }
+        $active = $begin > 0 && $begin <= $now;
+        return [
+            'RainStart' => $begin, 'RainEnd' => $end,
+            'RainIn' => $begin ? max(0, (int) ceil(($begin - $now) / 60)) : -1,
+            'RainDuration' => $end ? (int) ceil(($end - max($begin, $now)) / 60) : ($begin ? -1 : 0),
+            'PrecipMax' => $peak, 'PrecipAmount' => round($amount, 3),
+            'PrecipType' => $kind, 'ForecastUntil' => $until, 'RainNow' => $active
+        ];
     }
 
     public function CheckRainbowConnection(): string
@@ -1896,8 +2321,9 @@ HTML;
         $apiKey = trim($this->ReadPropertyString('RainbowApiKey'));
         if ($apiKey === '') return "Rainbow: API-Key fehlt in der Modulkonfiguration.";
 
+        $this->CountRainbowRequest('snapshots');
         $snapshot = $this->HttpGetResult(
-            'https://api.rainbow.ai/tiles/v1/snapshot?layer=precip',
+            'https://api.rainbow.ai/tiles/v1/snapshot?layer=' . self::RAINBOW_LAYER,
             ['Ocp-Apim-Subscription-Key: ' . $apiKey, 'Cache-Control: no-cache'],
             10
         );
@@ -1919,7 +2345,8 @@ HTML;
         $radians = deg2rad($lat);
         $y = max(0, min(127, (int) floor((1 - log(tan($radians) + 1 / cos($radians)) / M_PI) / 2 * 128)));
         $url = str_replace(['{z}', '{x}', '{y}'], [(string) $zoom, (string) $x, (string) $y],
-            $this->BuildRainbowTileUrl('precip', $timestamp, 0, 8, $apiKey));
+            $this->BuildRainbowTileUrl(self::RAINBOW_LAYER, $timestamp, 0, 8, $apiKey));
+        $this->CountRainbowRequest('tiles');
         $tile = $this->HttpGetResult($url, [], 15);
         $lines[] = $this->DescribeRainbowResponse('Tile (Standort, Zoom 7)', $tile);
         if ($tile['status'] === 200 && $tile['error'] === 0) {
@@ -2005,31 +2432,23 @@ HTML;
         $provider = $this->ReadPropertyString('RadarProvider');
         $radarMaxZoom = 18; // Höherer Kartenzoom vergrößert vorhandene Radardaten (Overzoom).
         $zoom = min(max(1, $this->ReadPropertyInteger('Zoom')), $radarMaxZoom);
-        [$mapTileUrl, $mapAttribution, $subdomains] = $this->GetMapStyle();
+        [$mapTileUrl, $mapAttribution, $subdomains, $openFreeMapStyle] = $this->GetMapStyle();
 
         return [
             'lat' => $lat,
             'lon' => $lon,
             'zoom' => $zoom,
-            'theme' => $this->ReadPropertyString('Theme'),
             'radarProvider' => $provider,
             'radarMaxZoom' => $radarMaxZoom,
-            'radarRefreshSeconds' => $this->GetRadarRefreshSeconds(),
             'enableAutoplay' => $this->ReadPropertyBoolean('EnableAutoplay'),
             'showTileDebug' => $this->ReadPropertyBoolean('ShowTileDebug'),
             'legend' => $this->BuildRadarLegendPayload(),
             'radarPalette' => $this->GetRadarPalette(),
+            'openFreeMapStyle' => $openFreeMapStyle,
             'mapTileUrl' => $mapTileUrl,
             'mapAttribution' => $mapAttribution,
             'mapSubdomains' => $subdomains
         ];
-    }
-
-    private function GetRadarRefreshSeconds(): int
-    {
-        // Ein konfiguriertes 10-Minuten-Intervall darf MeteoSwiss-Frames nicht überspringen.
-        $providerInterval = $this->ReadPropertyString('RadarProvider') === 'meteoswiss' ? 300 : 600;
-        return min($providerInterval, max(60, $this->ReadPropertyInteger('RadarRefreshSeconds')));
     }
 
     private function RefreshWeatherWatchRegistrations(): void
@@ -2398,7 +2817,7 @@ HTML;
     private function BuildRainbowPayload(): array
     {
         $apiKey = trim($this->ReadPropertyString('RainbowApiKey'));
-        $layer = 'precip';
+        $layer = self::RAINBOW_LAYER;
 
         if ($apiKey === '') {
             $this->SendDebug(
@@ -2413,8 +2832,9 @@ HTML;
             ];
         }
 
+        $this->CountRainbowRequest('snapshots');
         $snapshotUrl = 'https://api.rainbow.ai/tiles/v1/snapshot?layer=' . rawurlencode($layer);
-        $json = $this->HttpGet(
+        $response = $this->HttpGetResult(
             $snapshotUrl,
             [
                 'Ocp-Apim-Subscription-Key: ' . $apiKey,
@@ -2423,7 +2843,8 @@ HTML;
             ],
             10
         );
-        $data = json_decode($json, true);
+        $accessError = $this->RainbowAccessError('Snapshot', $response);
+        $data = !$response['error'] && $response['status'] === 200 ? json_decode($response['body'], true) : null;
         $snapshot = (is_array($data) && isset($data['snapshot'])) ? (int) $data['snapshot'] : 0;
 
         if ($snapshot <= 0) {
@@ -2436,7 +2857,7 @@ HTML;
             return [
                 'provider' => 'rainbow',
                 'frames' => [],
-                'error' => 'Rainbow Snapshot ungültig'
+                'error' => $accessError ?: 'Rainbow Snapshot ungültig'
             ];
         }
 
@@ -2513,7 +2934,7 @@ HTML;
         }
         if (!$allowed || ($metadata['updatedAt'] ?? 0) < time() - 1200) return ['status' => 409];
 
-        $url = strtr($this->BuildRainbowTileUrl('precip', $request['snapshot'], $request['offset'], 8, $key),
+        $url = strtr($this->BuildRainbowTileUrl(self::RAINBOW_LAYER, $request['snapshot'], $request['offset'], 8, $key),
             ['{z}' => (string) $zoom, '{x}' => (string) $request['x'], '{y}' => (string) $request['y']]);
         $hash = hash('sha256', $url);
         // 16 Plätze à 4 KiB inklusive JSON. Grössere PNGs nur an die Kachel weitergeben.
@@ -2525,9 +2946,14 @@ HTML;
             if (($cached['hash'] ?? '') === $hash && $cached['expires'] > time()) {
                 return ['status' => 200, 'png' => $cached['png']];
             }
-            if ((int) $this->GetBuffer('RainbowPause') > time()) return ['status' => 429];
+            if ((int) $this->GetBuffer('RainbowPause') > time()) {
+                return ['status' => 429, 'message' => $this->GetBuffer('RainbowErrorBilder')];
+            }
+            $this->CountRainbowRequest('tiles');
             $response = $this->HttpGetResult($url, [], 10);
+            $accessError = $this->RainbowAccessError('Bilder', $response);
             if ($response['status'] === 429) $this->SetBuffer('RainbowPause', (string) (time() + 60));
+            if ($accessError !== '') return ['status' => $response['status'], 'message' => $accessError];
             if ($response['error']) return ['status' => 502];
             if ($response['status'] !== 200) return ['status' => $response['status'] ?: 502];
             $body = $response['body'];
@@ -2685,6 +3111,12 @@ HTML;
         return !($latitude === 0.0 && $longitude === 0.0);
     }
 
+    private function SelectedMapStyle(): string
+    {
+        $style = $this->ReadPropertyString('MapStyle');
+        return in_array($style, ['ofm-auto', 'ofm-dark', 'ofm-fiord'], true) ? 'ofm-positron' : $style;
+    }
+
     private function GetMapStyle(): array
     {
         $mapStyles = [
@@ -2721,7 +3153,8 @@ HTML;
             ]
         ];
 
-        $style = $this->ReadPropertyString('MapStyle');
+        $style = $this->SelectedMapStyle();
+        $vector = str_starts_with($style, 'ofm-') ? substr($style, 4) : null;
         if (!isset($mapStyles[$style])) {
             $style = 'street';
         }
@@ -2729,7 +3162,8 @@ HTML;
         return [
             $mapStyles[$style]['url'],
             $mapStyles[$style]['attribution'],
-            $mapStyles[$style]['subdomains'] ?? []
+            $mapStyles[$style]['subdomains'] ?? [],
+            isset(self::OPEN_FREE_MAP[$vector]) ? $vector : null
         ];
     }
 

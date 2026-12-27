@@ -58,17 +58,41 @@ Kostenlos nutzbar. Radarbilder für die Schweiz. Bilder im Abstand von 5 min. Ka
 
 ## Aktualisierung
 
-Das Modul erzeugt **keinen permanenten Hintergrundverkehr**.
+Standardmässig wird die Standortprognose im Hintergrund nicht abgerufen.
 
 Das Radar wird
 
-* beim Öffnen der Visualisierung sofort aktualisiert,
-* anschließend im konfigurierten Aktualisierungsintervall,
+* sofort gestartet, sobald die Kachel sichtbar ist,
+* anschliessend alle 60 Sekunden für alle drei Anbieter,
 * ausschließlich solange die Visualisierung geöffnet bzw. sichtbar ist.
 
-Dadurch entstehen keine regelmäßigen Radarabrufe, wenn die Visualisierung nicht verwendet wird.
+Beim Öffnen und Wiederöffnen nutzt die Kachel weniger als 60 Sekunden alte Radardaten direkt. Fehlen aktuelle Daten, fordert sie diese einmal an. Nach einer Verbindungsunterbrechung versucht sie den Abruf nach 5 und 15 Sekunden, danach im Minutentakt. In den ersten drei Sekunden nach dem Start lädt sie jeweils nur eine Radarkachel gleichzeitig.
+
+Die [Rainbow-Snapshot-Abfrage](https://doc.rainbow.ai/) ist kostenlos. Neu abgerufene Kartenbilder zählen zum Kontingent. Die optionale Standortprognose hat einen eigenen Zeitplan.
 
 ---
+
+### Optionale Standortprognose
+
+Unter **Radar → Rainbow-Standortprognose und Variablen aktivieren** einschalten. Voraussetzung sind ein gespeicherter Rainbow-Schlüssel und ein Standort aus OpenWeather OneCall oder der Symcon-Standorteinstellung. Die Funktion ist standardmässig aus. Nach dem Einschalten sendet Symcon die Standortkoordinaten auch bei geschlossener Kachel an Rainbow. Die Auswahl des Kartenanbieters bleibt unabhängig davon.
+
+Die [Global-Prognose](https://doc.rainbow.ai/switch-to-global/) deckt bis zu vier Stunden ab. Bei trockenem Ausblick ruft Symcon sie alle 30 Minuten ab, bei späterem Niederschlag alle 15 Minuten und bei Niederschlag innerhalb der nächsten 30 Minuten alle 5 Minuten. Der Countdown wird jede Minute lokal aktualisiert. Bei durchgehendem Betrieb sind das je nach Wetter etwa 1.440 bis 8.640 Standortabrufe in 30 Tagen, zusätzlich zu den Kartenabrufen.
+
+**Für Automationen zuerst `ForecastValid` prüfen.** Bei Fehlern oder nach dem Abschalten bleiben die zuletzt bekannten Werte und ihre Variablen-IDs erhalten. `ForecastStatus` nennt den Zustand. Bei HTTP 429 pausiert der Standortabruf eine Stunde.
+
+| Variable | Bedeutung |
+|---|---|
+| `RainNow` | Regen oder Mischregen laut Prognose für die aktuelle Minute |
+| `RainStart`, `RainEnd` | Erstes zusammenhängendes Regenereignis als Unix-Zeit. 0 bedeutet kein bekannter Zeitpunkt. Bei laufendem Regen zählt der früheste bekannte Beginn. |
+| `RainIn` | Minuten bis zum Regen, 0 bei laufendem Regen, −1 ohne Regen im Zeitraum |
+| `RainDuration` | Verbleibende bzw. erwartete Minuten des ersten Ereignisses, −1 bei offenem Ende, 0 ohne Regen |
+| `PrecipType` | Aktuelle oder nächste Niederschlagsart, einschliesslich Schnee |
+| `PrecipMax`, `PrecipAmount` | Höchste Intensität in mm/h und aufsummierte Menge in mm im verbleibenden Prognosezeitraum |
+| `ForecastUpdated`, `ForecastUntil` | Letzter erfolgreicher Abruf und Ende der verfügbaren Prognose |
+
+Bei abgelehntem API-Schlüssel, fehlender Berechtigung oder erreichtem Limit erscheint der Hinweis automatisch unter **Radar** und beim betroffenen Abruf in der Kachel oder im Prognosestatus. Rainbow meldet ein verbrauchtes Monatskontingent über `quota_exceeded`.
+
+Der Abschnitt **Radar** zeigt beim Öffnen die Abrufe dieser Instanz im aktuellen Kalendermonat. Auch fehlgeschlagene HTTP-Versuche zählen, Cachetreffer dagegen nicht. Der Zähler trennt Kartenbilder, Standortprognosen und kostenlose Snapshots. Die verbindliche Abrechnung richtet sich nach dem [Rainbow-Tarif](https://developer.rainbow.ai/#pricing).
 
 ## Voraussetzungen
 
@@ -94,7 +118,6 @@ oder
 Einstellbar sind
 
 * Radarprovider
-* Aktualisierungsintervall
 * Autoplay (erhöht die Anzahl der Kachelabrufe, insbesondere bei Rainbow)
 * Tile-Debug
 * Rainbow-API-Schlüssel und Vorhersagedauer
@@ -103,15 +126,20 @@ Die Instanz speichert Radarmetadaten für 30 Sekunden zwischen. Bei fehlenden Bi
 
 RainViewer lädt höchstens 90 Radarkacheln pro Minute und Ansicht. Bei grossen Karten kann die Animation während des ersten Durchlaufs warten. Mehrere Geräte mit derselben IP teilen sich dieses lokale Limit nicht.
 
-Rainbow liefert seine PNGs über den HTML-SDK-Kanal von Symcon. Der API-Schlüssel bleibt auf dem Server. Die statische Kachelvorschau ohne aktive SDK-Verbindung kann deshalb keine Rainbow-Bilder laden.
+Rainbow verwendet für alle Niederschlagsbilder `precip-global` mit der Farbpalette 8 und liefert seine PNGs über den HTML-SDK-Kanal von Symcon. Der API-Schlüssel bleibt auf dem Server. Die statische Kachelvorschau ohne aktive SDK-Verbindung kann deshalb keine Rainbow-Bilder laden.
 
 Die Zeitangabe warnt bei MeteoSchweiz nach 15 Minuten und bei den übrigen Anbietern nach 25 Minuten vor alten Daten. Für Rainbow zählt der Snapshot, auch wenn gerade eine Prognose angezeigt wird.
 
 ### Darstellung
 
-* Kartenstil
+* Kartenstil (Standard Street)
 * Startzoom
-* Hell/Dunkel-Theme
+
+Die Kachel übernimmt automatisch das helle oder dunkle Design der Symcon-Visualisierung. Massgeblich sind ausschliesslich die Hintergrund- und Textfarbe der Kachel in Symcon.
+
+Für OpenFreeMap stehen Liberty, Bright und Positron zur Auswahl. Bisherige Einstellungen für Automatisch, Dark und Fiord verwenden Positron. Die Karte bleibt auch bei dunklen Bedienfeldern hell.
+
+Nur bei diesen Optionen lädt die Kachel [MapLibre GL JS](https://github.com/maplibre/maplibre-gl-js) und [MapLibre GL Leaflet](https://github.com/maplibre/maplibre-gl-leaflet) von unpkg.com. [OpenFreeMap](https://openfreemap.org/) liefert die Karte ohne API-Schlüssel. Bei fehlendem WebGL oder wenn der Kartenstil nicht geladen werden kann, verwendet die Kachel Street.
 
 ---
 
@@ -159,6 +187,11 @@ Feedback, Verbesserungsvorschläge und Pull Requests sind jederzeit willkommen.
 ---
 
 ## Versionen
+
+**Version 1.8 (27.12.2026)**
+* Rainbow Global mit optionaler Standortprognose, Regenbeginn und Regenende sowie monatlichem Abrufzähler.
+* Neue OpenFreeMap-Kartenstile Liberty, Bright und Positron. Die Bedienfelder übernehmen das Symcon-Design.
+* Sofortiger Radarstart, weniger doppelte Anfragen und automatische Wiederholung bei Verbindungsproblemen.
 
 **Version 1.7 (16.12.2026)**
 * MeteoSwiss zeigt zwei Stunden Radarhistorie. Fehlende Bilder werden automatisch nachgeladen.

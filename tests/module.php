@@ -6,6 +6,19 @@ class IPSModuleStrict
     protected function GetBufferList() { return array_keys($this->buffers); }
     protected function GetBuffer($name) { return $this->buffers[$name] ?? ''; }
     protected function SetBuffer($name, $value) { $this->buffers[$name] = $value; return true; }
+    protected function UpdateFormField($name, $field, $value) { $this->formUpdates[$name][$field] = $value; }
+    public array $formUpdates = [];
+    public array $timers = [];
+    public array $values = [];
+    protected function RegisterTimer($id, $ms, $script) { $this->timers[$id] = $ms; }
+    protected function SetTimerInterval($id, $ms) { $this->timers[$id] = $ms; }
+    protected function RegisterVariableBoolean($id, ...$args) { $this->values[$id] ??= false; }
+    protected function RegisterVariableFloat($id, ...$args) { $this->values[$id] ??= 0.0; }
+    protected function RegisterVariableInteger($id, ...$args) { $this->values[$id] ??= 0; }
+    protected function RegisterVariableString($id, ...$args) { $this->values[$id] ??= ''; }
+    protected function GetIDForIdent($id) { return isset($this->values[$id]) ? 1 : false; }
+    protected function GetValue($id) { return $this->values[$id]; }
+    protected function SetValue($id, $value) { $this->values[$id] = $value; }
     public int $InstanceID = 12345;
     public array $properties = [];
     public array $attributes = [];
@@ -28,7 +41,8 @@ class IPSModuleStrict
 }
 function IPS_SemaphoreEnter($name, $timeout) { return true; }
 function IPS_SemaphoreLeave($name) {}
-function IPS_GetInstanceListByModuleID($id) { return []; }
+function IPS_GetInstanceListByModuleID($id) { return isset($GLOBALS['testLocation']) ? [50001] : []; }
+function IPS_GetProperty($id, $name) { return json_encode($GLOBALS['testLocation']); }
 function IPS_SetProperty($id, $name, $value) {
     global $module;
     check($id === $module->InstanceID, 'Wrong target instance');
@@ -58,13 +72,37 @@ for ($i = 0; $i < 2; $i++) {
 }
 $form = json_decode($module->GetConfigurationForm(), true, 512, JSON_THROW_ON_ERROR);
 check(count($form['elements']) > 0, 'Configuration form missing');
+check(!str_contains(json_encode($form), '"name":"Theme"'), 'Theme follows Symcon automatically');
+$mapConfig = new ReflectionMethod(Regenradar::class, 'BuildClientConfig');
+check($module->properties['MapStyle'] === 'street', 'Preserve Street default');
+$street = $mapConfig->invoke($module)['mapTileUrl'];
+foreach (['ofm-auto', 'ofm-dark', 'ofm-fiord'] as $legacy) {
+    $module->properties['MapStyle'] = $legacy;
+    check(!str_contains(json_encode($form), $legacy), 'Removed style still selectable');
+    check($mapConfig->invoke($module)['openFreeMapStyle'] === 'positron', 'Legacy style uses Positron');
+    $legacyForm = json_decode($module->GetConfigurationForm(), true, 512, JSON_THROW_ON_ERROR);
+    $items = array_merge(...array_column($legacyForm['elements'], 'items'));
+    check(array_column($items, 'value', 'name')['MapStyle'] === 'ofm-positron', 'Form shows Positron');
+}
+foreach (['liberty', 'bright', 'positron'] as $style) {
+    $module->properties['MapStyle'] = 'ofm-' . $style;
+    check(str_contains(json_encode($form), '"value":"ofm-' . $style . '"'), 'Missing OpenFreeMap option ' . $style);
+    $map = $mapConfig->invoke($module);
+    check($map['openFreeMapStyle'] === $style && $map['mapTileUrl'] === $street, 'Vector style and Street fallback');
+}
+foreach (['ofm-unknown', 'topo', 'natgeo', 'satellite', 'hot', 'osmfr', 'opentopo', 'street'] as $style) {
+    $module->properties['MapStyle'] = $style;
+    $map = $mapConfig->invoke($module);
+    check($map['openFreeMapStyle'] === null && !empty($map['mapTileUrl']), 'Raster style ' . $style);
+}
 $buttons = array_values(array_filter($form['actions'], static fn(array $item): bool => $item['type'] === 'Button'));
-check(count($buttons) === 1 && $buttons[0]['onClick'] === 'echo RGR_CheckRainbowConnection($id);', 'Only the Rainbow diagnostic needs a manual action');
+check(!$buttons, 'No manual connection button');
+check(str_contains(json_encode($form, JSON_UNESCAPED_UNICODE), 'API-Schlüssel fehlt'), 'Missing key shown automatically');
 try { $module->RequestAction('SetRadarProvider', 'invalid'); throw new RuntimeException('Invalid provider accepted'); }
 catch (Exception $e) { check(str_contains($e->getMessage(), 'Ungültiger Radar-Provider'), 'Unexpected provider error'); }
 $method = new ReflectionMethod(Regenradar::class, 'BuildRainbowTileUrl');
-$url = $method->invoke($module, 'precip', 1791889800, 14400, 8, 'test key&');
-check($url === 'https://api.rainbow.ai/tiles/v1/precip/1791889800/14400/{z}/{x}/{y}?color=8&token=test%20key%26', 'Rainbow URL/credential encoding');
+$url = $method->invoke($module, 'precip-global', 1791889800, 14400, 8, 'test key&');
+check($url === 'https://api.rainbow.ai/tiles/v1/precip-global/1791889800/14400/{z}/{x}/{y}?color=8&token=test%20key%26', 'Rainbow URL/credential encoding');
 $legendMethod = new ReflectionMethod(Regenradar::class, 'BuildRadarLegendPayload');
 $referenceEntries = null;
 foreach (['rainviewer', 'rainbow', 'meteoswiss'] as $provider) {
@@ -95,16 +133,13 @@ $last = end($module->messages);
 check($last['type'] === 'reload' && $last['data']['config']['radarProvider'] === 'rainbow', 'Provider switch must send the new configuration');
 echo "PASS provider switch action and updated visualization payload\n";
 
-$configMethod = new ReflectionMethod(Regenradar::class, 'BuildClientConfig');
-foreach (['rainviewer' => 600, 'rainbow' => 600, 'meteoswiss' => 300] as $provider => $cap) {
+check(!isset($module->properties['RadarRefreshSeconds']), 'No configurable radar interval');
+check(!str_contains(json_encode($form), 'RadarRefreshSeconds'), 'No interval field in the form');
+foreach (['rainviewer', 'rainbow', 'meteoswiss'] as $provider) {
     $module->properties['RadarProvider'] = $provider;
-    foreach ([0 => 60, 60 => 60, 120 => 120, 600 => $cap, 3600 => $cap] as $requested => $expected) {
-        $module->properties['RadarRefreshSeconds'] = $requested;
-        $config = $configMethod->invoke($module);
-        check($config['radarRefreshSeconds'] === $expected, 'Refresh interval must respect provider cadence and minimum');
-    }
+    check(!isset($configMethod->invoke($module)['radarRefreshSeconds']), 'Interval is fixed in the visualization');
 }
-echo "PASS provider refresh cadence and configured faster intervals\n";
+echo "PASS fixed radar interval for every provider\n";
 
 class RainbowDiagnosticFixture extends Regenradar
 {
@@ -139,7 +174,7 @@ $result = $diagnostic->CheckRainbowConnection();
 check(str_contains($result, 'PNG-Bild empfangen'), 'Diagnostic must validate a real PNG response');
 check(!str_contains($result, 'TEST_KEY_DO_NOT_PRINT'), 'Successful diagnostic must not expose the key');
 $request = end($diagnostic->requests);
-check(str_contains($request['url'], '/tiles/v1/precip/1792957800/0/7/64/64?color=8&token='), 'Diagnostic must test the same tile API/query authentication as the browser');
+check(str_contains($request['url'], '/tiles/v1/precip-global/1792957800/0/7/64/64?color=8&token='), 'Diagnostic must test the same tile API/query authentication as the browser');
 $diagnostic->responses = [
     ['status' => 200, 'error' => 0, 'body' => '{"snapshot":1792957800}'],
     ['status' => 429, 'error' => 0, 'body' => 'private response']
@@ -262,3 +297,100 @@ $budget->responses = [['status'=>200, 'error'=>0, 'body'=>$large]];
 $budget->RequestAction('RainbowTile', json_encode(['y'=>63] + $tile));
 check(end($budget->messages)['data']['png'] === base64_encode($large) && $before === $budget->buffers, 'Large images must bypass cache intact');
 echo "PASS legacy cleanup, 128 tiles, large PNG bypass, buffer bytes: " . array_sum(array_map('strlen', $budget->buffers)) . PHP_EOL;
+
+check(str_ends_with($proxy->requests[0]['url'], 'snapshot?layer=precip-global'), 'Use Global snapshots');
+check(str_contains($proxy->requests[1]['url'], '/tiles/v1/precip-global/'), 'Use Global PNGs');
+$counts = json_decode($proxy->attributes['RainbowUsage'], true);
+check($counts['snapshots'] === 1 && $counts['tiles'] === 2, 'Count attempts excluding cache and local rate limits');
+check($module->timers['RainbowNowcast'] === 0 && !$module->values, 'No background service by default');
+
+$point = new RainbowDiagnosticFixture();
+$point->Create();
+$point->properties['RadarProvider'] = 'rainbow';
+$point->properties['EnableRainbowNowcast'] = true;
+$point->ApplyChanges();
+$point->UpdateNowcast();
+check(!$point->values['ForecastValid'] && !$point->requests, 'No request without key');
+$point->properties['RainbowApiKey'] = 'PRIVATE_NOWCAST';
+$point->UpdateNowcast();
+check(!$point->requests && $point->values['ForecastStatus'] === 'Standort fehlt', 'No request to null island');
+$testLocation = ['latitude'=>47.37, 'longitude'=>8.54];
+$now = time();
+$forecast = [];
+for ($i=0; $i<240; $i++) {
+    $wet = $i >= 10 && $i < 20;
+    $forecast[] = ['timestampBegin'=>$now+$i*60, 'timestampEnd'=>$now+($i+1)*60,
+        'precipRate'=>$wet ? 6 : 0, 'precipType'=>$wet ? 'rain' : 'no_precipitation'];
+}
+$point->responses = [['status'=>200,'error'=>0,'body'=>json_encode(['forecast'=>$forecast])]];
+$point->UpdateNowcast();
+$point->UpdateNowcast();
+check(count($point->requests) === 1 && $point->timers['RainbowNowcast'] === 60000, 'Local countdown must reuse forecast');
+check($point->requests[0]['url'] === 'https://api.rainbow.ai/nowcast/v1/precip-global/8.540000/47.370000', 'Send longitude before latitude');
+check(!str_contains(json_encode([$point->buffers,$point->debug,$point->attributes,$point->values]), 'PRIVATE_NOWCAST'), 'Never persist key in forecast data');
+$v = $point->values;
+check($v['ForecastValid'] && !$v['RainNow'] && $v['RainIn'] === 10 && $v['RainStart'] === $now+600 && $v['RainEnd'] === $now+1200, 'First rain interval');
+check($v['PrecipMax'] == 6 && $v['PrecipAmount'] === 1.0 && $v['RainDuration'] === 10 && $v['ForecastUntil'] === $now+14400, 'Integrate mm/h across four hours');
+$cache = json_decode($point->buffers['PointForecast'], true);
+$values = new ReflectionMethod(Regenradar::class, 'ForecastValues');
+$active = $values->invoke($point, $cache['rows'], $now+900);
+check($active['RainNow'] && $active['RainStart'] === $now+600 && $active['RainIn'] === 0 && $active['RainDuration'] === 5, 'Ongoing rain keeps original start');
+$dry = $values->invoke($point, $cache['rows'], $now+1200);
+check(!$dry['RainNow'] && $dry['RainIn'] === -1 && $dry['PrecipAmount'] === 0.0, 'Rain ends on boundary');
+$snow = $values->invoke($point, [[$now,$now+60,6,'snow']], $now);
+check(!$snow['RainNow'] && $snow['PrecipType'] === 'Schnee', 'Snow alone is not rain');
+$mixed = $values->invoke($point, [[$now,$now+60,6,'mixed']], $now);
+check($mixed['RainNow'] && !$mixed['RainEnd'] && $mixed['RainDuration'] === -1, 'Open end is unknown');
+$parse = new ReflectionMethod(Regenradar::class, 'ForecastRows');
+check(!$parse->invoke($point, [$forecast[0],$forecast[2]], $now), 'Reject gaps');
+$next = new ReflectionMethod(Regenradar::class, 'NextForecastRequest');
+foreach ([0=>300,3600=>900,7200=>1800] as $offset=>$delay) {
+    $rows = [[$now+$offset,$now+14400,$offset===7200?0:1,'rain']];
+    check($next->invoke($point,$rows,$now) === $now+$delay, 'Adaptive refresh');
+}
+$cache['next'] = 0;
+$point->buffers['PointForecast'] = json_encode($cache);
+$point->responses = [['status'=>429,'error'=>0,'body'=>'{"code":"quota_exceeded"}']];
+$point->UpdateNowcast();
+$point->UpdateNowcast();
+check(str_contains($point->values['ForecastStatus'], 'Monatskontingent'), 'Report exhausted quota for point forecasts');
+check(!$point->values['ForecastValid'] && $point->values['RainStart'] === $now+600 && count($point->requests) === 2, 'Cooldown without false dry data');
+check(json_decode($point->attributes['RainbowUsage'],true)['nowcasts'] === 2, 'Count nowcast requests');
+$point->attributes['RainbowUsage'] = '{"month":"2000-01","nowcasts":7}';
+check((new ReflectionMethod(Regenradar::class,'RainbowUsage'))->invoke($point)['nowcasts'] === 0, 'Monthly rollover');
+$point->properties['EnableRainbowNowcast'] = false;
+$point->properties['RainbowApiKey'] = '';
+$point->ApplyChanges();
+$point->UpdateNowcast();
+check(!$point->timers['RainbowNowcast'] && !$point->values['ForecastValid'] && $point->values['ForecastStatus'] === 'Deaktiviert', 'Disable without deleting variables');
+echo "PASS Global, optional nowcast, schedule, rain, snow, missing data, usage and cooldown\n";
+
+$automatic = new RainbowDiagnosticFixture();
+$automatic->Create();
+$automatic->properties['RadarProvider'] = 'rainbow';
+$automatic->properties['RainbowApiKey'] = 'TEST_KEY_DO_NOT_PRINT';
+foreach ([[401, 'ungültig'], [403, 'Tarif'], [429, 'Anfragelimit'], [429, 'Monatskontingent']] as [$code, $expected]) {
+    $body = $expected === 'Monatskontingent' ? '{"code":"quota_exceeded"}' : 'PRIVATE_RESPONSE';
+    $automatic->responses = [['status'=>$code, 'error'=>0, 'body'=>$body]];
+    $automatic->UpdateRadar();
+    check(str_contains(end($automatic->messages)['data']['error'], $expected), 'Automatic snapshot error');
+    check(str_contains($automatic->formUpdates['RainbowUsageInfo']['caption'], $expected), 'Automatic configuration hint');
+}
+$automatic->responses = [
+    ['status'=>200,'error'=>0,'body'=>'{"snapshot":1792957800}'],
+    ['status'=>429,'error'=>0,'body'=>'{"detail":{"code":"quota_exceeded"}}'],
+    ['status'=>200,'error'=>0,'body'=>$png]
+];
+$automatic->UpdateRadar();
+check(!str_contains($automatic->formUpdates['RainbowUsageInfo']['caption'], 'Monatskontingent'), 'Clear recovered snapshot error');
+foreach ([1,2] as $attempt) {
+    $automatic->RequestAction('RainbowTile', json_encode($tile));
+    check(str_contains(end($automatic->messages)['data']['message'], 'Monatskontingent'), 'Tile error survives cooldown');
+}
+$automatic->buffers['RainbowPause'] = '';
+$automatic->RequestAction('RainbowTile', json_encode($tile));
+check(!str_contains($automatic->formUpdates['RainbowUsageInfo']['caption'], 'Monatskontingent'), 'Clear recovered tile error');
+check(count($automatic->requests) === 7, 'No extra diagnostic request');
+$public = json_encode([$automatic->messages, $automatic->formUpdates, $automatic->debug]);
+check(!str_contains($public, 'PRIVATE_RESPONSE') && !str_contains($public, 'TEST_KEY_DO_NOT_PRINT'), 'Error messages must not leak secrets');
+echo "PASS automatic Rainbow access, quota, form updates and recovery\n";

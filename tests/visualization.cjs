@@ -6,7 +6,7 @@ const source = readFileSync(process.argv[2] || '/tmp/regenradar-test.js', 'utf8'
 function extract(start, end) { return source.slice(source.indexOf(start), source.indexOf(end, source.indexOf(start))); }
 const calls = [];
 const context = vm.createContext({
-    Math, Number, console, setTimeout:() => 1, clearTimeout() {}, wrRadarPayload:null,
+    wrRadarReady:true, wrVisible:()=>true, Math, Number, console, setTimeout:() => 1, clearTimeout() {}, wrRadarPayload:null,
     wrColors:null, wrFrames:[], wrRadarLayer:null,
     document: {visibilityState: 'hidden', getElementById() { return null; }},
     wrMap: {attributionControl: {
@@ -77,7 +77,20 @@ assert.ok(statusMessages.at(-1).includes('nicht erreichbar'), 'Failed tile set m
 tileEvents.tileload({coords:{z:7,x:65,y:44}});tileEvents.load();
 assert.equal(tileLayer.wrLoadError, false);
 assert.equal(statusMessages.at(-1), '20:50:00', 'Successful retry clears the error');
-console.log('PASS tile failure visibility and recovery');
+const coords = {z:7,x:65,y:44};
+tileEvents.tileerror({coords, error:{rainbowMessage:'Rainbow: Monatskontingent erschöpft'}});
+tileEvents.tileload({coords:{...coords,x:66}});
+tileEvents.load();
+assert.match(statusMessages.at(-1), /Monatskontingent/);
+tileEvents.tileload({coords});
+tileEvents.load();
+assert.equal(statusMessages.at(-1),'20:50:00');
+context.wrRenderRadar({provider:'rainbow',frames:[],error:'Rainbow: API-Schlüssel ungültig'});
+assert.match(statusMessages.at(-1), /ungültig/);
+context.wrRenderRadar({provider:'rainbow',frames:[{time:1}],snapshot:1});
+tileEvents.load();
+assert.equal(statusMessages.at(-1),'20:50:00');
+console.log('PASS tile failure visibility, Rainbow errors and recovery');
 
 // A success on another tile or later viewport must not clear an unresolved failure.
 tileEvents.tileload({coords:{z:7,x:64,y:44}});
@@ -130,7 +143,7 @@ console.log('PASS original HTML reload behavior restored');
 // Simulate throttling and failures without making upstream requests.
 const delays = [];
 const scheduler = vm.createContext({
-    document:{visibilityState:'visible'}, setTimeout(fn,ms){delays.push(ms);return 1;},
+    wrRadarReady:true, wrVisible:()=>true, wrSlowStartUntil:0, document:{visibilityState:'visible'}, setTimeout(fn,ms){delays.push(ms);return 1;},
     clearTimeout(){}, wrRadarLayer:null, wrShowStatus(){}, wrMap:{removeLayer(){}},
     wrRadarObjectUrlCache:{}, wrRadarLoadedAtCache:{}, wrRadarLayerCache:{}
 });
@@ -178,3 +191,71 @@ console.log('PASS RainViewer rolling limit and bounded retry schedule');
     assert.ok(layer.wrLoadError && layer.wrRetryTimer,'Broken HDF5 frame must be retried');
     console.log('PASS damaged HDF5, placeholder, cleanup and retry');
 })().catch(error=>{console.error(error); process.exitCode=1;});
+
+// Advance a deterministic clock through foreground/background and reconnect events.
+let clockMs = 100000, seq = 0, attempts = 0, renders = 0;
+const pending = new Map();
+function advance(ms) {
+    const end = clockMs + ms;
+    while (pending.size) {
+        const [id, task] = [...pending].sort((a,b)=>a[1].at-b[1].at)[0];
+        if (task.at > end) break;
+        pending.delete(id);
+        clockMs = task.at;
+        task.fn();
+    }
+    clockMs = end;
+}
+const timer = vm.createContext({
+    document:{visibilityState:'visible'}, window:{}, navigator:{onLine:true}, Date:{now:()=>clockMs},
+    wrRadarRefreshTimer:null, wrRadarReady:false, wrSlowStartUntil:0, wrConfig:{},
+    setTimeout(fn,ms){pending.set(++seq,{fn,at:clockMs+ms});return seq;},
+    clearTimeout(id){pending.delete(id);}, wrStopAnimation(){}, wrMap:null, wrInitMap(){}, wrSetText(){},
+    wrRenderRadar(){renders++;}, wrPump(){},
+    requestAction(name,value){
+        assert.equal(name,'RefreshRadar'); assert.equal(value,true);
+        attempts++;
+        if(attempts===1)throw Error('disconnected');
+        if(attempts===2)return false;
+    }
+});
+vm.runInContext(extract('function wrHandlePayload(', 'function handleMessage(')
+    +extract('const WR_RADAR_REFRESH_MS','function wrPlaceControlsOnPhone('),timer);
+const sync=timer.wrHandleRadarVisibilityChange;
+const reply=()=>timer.wrHandlePayload({type:'radar',data:{frames:[]}});
+timer.wrRenderWeather=()=>{};
+const init=updatedAt=>timer.wrHandlePayload({type:'init',data:{radar:{updatedAt,frames:[{time:1}]}}});
+init(40); // Exactly 60 seconds old, must refresh.
+timer.document.visibilityState='hidden';sync();advance(3000);
+assert.equal(attempts,0);
+timer.document.visibilityState='visible';sync();sync();assert.equal(attempts,1,'Start immediately, only once');
+advance(4999);assert.equal(attempts,1);
+advance(1);assert.equal(attempts,2);
+advance(15000);assert.equal(attempts,3);
+assert.equal(timer.wrRadarReady,false);
+reply();assert.equal(timer.wrRadarReady,true);
+assert.equal(renders,1);
+vm.runInContext('wrInView=false',timer);sync();advance(3000);
+vm.runInContext('wrInView=true',timer);sync();assert.equal(timer.wrRadarReady,true);
+assert.equal(attempts,3,'Recent radar data remains valid after resuming');
+advance(56999);assert.equal(attempts,3);
+advance(1);assert.equal(attempts,4);
+advance(15000);assert.equal(timer.wrRadarReady,false,'No reply');
+advance(5000);assert.equal(attempts,5);
+timer.navigator.onLine=false;sync();reply();advance(70000);
+assert.equal(attempts,5);
+assert.equal(timer.wrRadarReady,false);
+timer.navigator.onLine=true;sync();advance(2000);assert.equal(attempts,6);
+timer.document.visibilityState='hidden';sync();
+timer.document.visibilityState='visible';sync();advance(2500);
+assert.equal(attempts,6,'In-flight request must survive a fast resume without a duplicate');
+reply();assert.equal(pending.size,1);
+timer.wrStopRadarRefreshTimer();
+init((clockMs-15000)/1000);
+const before=renders;
+sync();
+assert.equal(renders,before+1,'Fresh initial data must render synchronously');
+assert.equal(attempts,6,'Skip redundant request');
+advance(44999);assert.equal(attempts,6);
+advance(1);assert.equal(attempts,7);
+console.log('PASS immediate start, visibility, duplicate suppression, transport retries and 60-second refresh');
