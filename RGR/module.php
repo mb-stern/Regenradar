@@ -1587,7 +1587,7 @@ function wrLoadMapAsset(url, css = false) {
 }
 
 function wrOpenFreeMapUrl(style, light) {
-    const name = style === 'auto' ? (light ? 'positron' : 'dark') : style;
+    const name = style === 'auto' ? (light ? 'positron' : 'fiord') : style;
     return 'https://tiles.openfreemap.org/styles/' + name;
 }
 

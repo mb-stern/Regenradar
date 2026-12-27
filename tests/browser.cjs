@@ -71,7 +71,7 @@ async function testTheme() {
  await check(false);
  style.removeProperty('--card-color');
  await check(false);
- if(changes.join()!=='positron,dark,positron,dark,positron,dark')throw Error('Unexpected style changes '+changes);
+ if(changes.join()!=='positron,fiord,positron,fiord,positron,fiord')throw Error('Unexpected style changes '+changes);
  if(actions.length || testReloadCount)throw Error('Theme must not reload the map');
 }
 function testProviders() {
