@@ -256,7 +256,7 @@ class Regenradar extends IPSModuleStrict
             'data' => [
                 'config'  => $this->BuildClientConfig(),
                 'weather' => $this->BuildWeatherPayload(),
-                'radar'   => $this->BuildRadarPayload()
+                'radar'   => $this->InitialRadarPayload()
             ]
         ];
 
@@ -1797,7 +1797,9 @@ function wrHandlePayload(payload) {
         } catch (e) {
             if (payload.data) {
                 wrRenderWeather(payload.data.weather);
-                wrHandlePayload({type:'radar', data:payload.data.radar});
+                wrLastReply = null;
+                wrLatestRadar = null;
+                wrRefreshRadar();
             }
             return;
         }
@@ -2062,9 +2064,11 @@ window.addEventListener('pageshow', () => {
 });
 if ('IntersectionObserver' in window) {
     const observer = new IntersectionObserver(entries => {
-        wrInView = entries[entries.length - 1].isIntersecting;
+        const entry = entries[entries.length - 1];
+        wrInView = entry.isIntersecting && entry.intersectionRatio >= 0.01
+            && entry.intersectionRect.width > 0 && entry.intersectionRect.height > 0;
         wrHandleRadarVisibilityChange();
-    });
+    }, {threshold: 0.01});
     observer.observe(document.getElementById('wetterradar-root'));
 }
 wrHandleRadarVisibilityChange();
@@ -2409,7 +2413,7 @@ HTML;
         $this->SendVisualizationMessage('reload', [
             'config'  => $this->BuildClientConfig(),
             'weather' => $this->BuildWeatherPayload(),
-            'radar'   => $this->BuildRadarPayload()
+            'radar'   => $this->InitialRadarPayload()
         ]);
     }
 
@@ -2630,6 +2634,21 @@ HTML;
         return hash('sha256', (string) ($payload['provider'] ?? '') . '|' .
             (string) ($latest['time'] ?? '') . '|' .
             json_encode($latest));
+    }
+
+    // Symcon erzeugt auch Kacheln ausserhalb des sichtbaren Bereichs.
+    // Hier weder auf den Metadaten-Lock warten noch den Anbieter kontaktieren.
+    private function InitialRadarPayload(): array
+    {
+        $provider = $this->ReadPropertyString('RadarProvider');
+        if ($provider === 'rainbow' && trim($this->ReadPropertyString('RainbowApiKey')) === '') {
+            return ['provider' => $provider, 'frames' => [], 'error' => 'Rainbow API-Key fehlt'];
+        }
+        $cached = json_decode($this->GetBuffer('RadarMetadata'), true);
+        if (($cached['provider'] ?? '') === $provider && ($cached['updatedAt'] ?? 0) > time() - 60) {
+            return $cached;
+        }
+        return ['provider' => $provider, 'frames' => []];
     }
 
     private function BuildRadarPayload(): array

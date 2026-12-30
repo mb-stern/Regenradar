@@ -254,9 +254,12 @@ $proxy->responses = [
     ['status' => 200, 'error' => 0, 'body' => $png]
 ];
 $page = $proxy->GetVisualizationTile();
+$proxy->ReloadHtml();
+check(count($proxy->requests) === 0, 'Preparing or reloading a hidden tile must not contact Rainbow');
 $proxy->UpdateRadar();
 $frames = end($proxy->messages)['data']['frames'];
-check(count($proxy->requests) === 1 && count($frames) === 37, 'Metadata shared across init and refresh');
+check(count($proxy->requests) === 1 && count($frames) === 37, 'First visible refresh fetches metadata once');
+check(str_contains($proxy->GetVisualizationTile(), '1792957800') && count($proxy->requests) === 1, 'Fresh metadata reused on reopen');
 check($frames[0]['snapshot'] === 1792950600 && $frames[36]['offset'] === 14400, 'Rainbow history and forecast');
 $tile = ['id'=>'a-1', 'snapshot'=>1792957800, 'offset'=>0, 'z'=>7, 'x'=>64, 'y'=>64];
 foreach ([['x'=>128], ['z'=>13], ['offset'=>1], ['snapshot'=>123]] as $invalid) {
@@ -283,6 +286,8 @@ $budget->properties['RainbowApiKey'] = 'TEST_KEY';
 $budget->buffers = ['PNG.00' => str_repeat('x', 220000), 'PNG.ff' => 'old', 'unrelated' => 'keep'];
 $budget->responses = [['status'=>200, 'error'=>0, 'body'=>'{"snapshot":1792957800}']];
 $budget->ApplyChanges();
+check(!$budget->requests, 'ApplyChanges does not fetch radar metadata');
+$budget->UpdateRadar();
 check($budget->buffers['PNG.00'] === '' && $budget->buffers['PNG.ff'] === '' && $budget->buffers['unrelated'] === 'keep', 'Clear legacy PNGs only');
 $small = str_pad($png, 2900, 'x');
 $budget->responses = array_fill(0, 128, ['status'=>200, 'error'=>0, 'body'=>$small]);
