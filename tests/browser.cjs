@@ -12,6 +12,9 @@ const {readFileSync} = require('node:fs');
         .replace('window.location.reload();', 'testReloadCount++;'); // Observe a navigation request without destroying the test page.
     const palette = readFileSync(__dirname + '/../RGR/radar-palette.json', 'utf8');
     const leaflet = readFileSync(process.argv[3] || '/tmp/leaflet.js', 'utf8');
+    const viewport = 'window.count=0;let wrRadarRefreshTimer=null,wrRadarReady=false,wrConfig={},wrMap=null;function wrStopAnimation(){} function wrInitMap(){} function requestAction(){window.count++;}\n'
+        +source.slice(source.indexOf('const WR_RADAR_REFRESH_MS'),source.indexOf('function wrPlaceControlsOnPhone('))
+        +source.slice(source.indexOf("document.addEventListener('visibilitychange', wrHandleRadarVisibilityChange)"));
     const html = `<html><body><div id="wetterradar-root"></div><pre id="result">PENDING</pre><div id="wr-legend"></div><span id="wr-frame-time"></span><script>${leaflet}</script><script>
 let wrConfig={radarPalette:${palette},radarProvider:"rainviewer",radarMaxZoom:18};
 ${theme}
@@ -40,6 +43,30 @@ function requestAction(ident,value) {if(ident==='RainbowTile'){
  wrHandlePayload({type:'tile',data:{id:req.id,status:200,png:input.toDataURL().split(',')[1]}});
  return;
 }if(failAction)throw Error('Test transport failure');actions.push([ident,value]);}
+async function testViewport(){
+ const frame=document.createElement('iframe');
+ frame.style.cssText='position:fixed;left:0;top:120vh;width:300px;height:300px;border:none';
+ document.body.appendChild(frame);
+ const doc=frame.contentDocument;
+ doc.body.style.margin='0';
+ doc.body.innerHTML='<div id="wetterradar-root" style="height:100vh"></div>';
+ const script=doc.createElement('script');
+ script.textContent=${JSON.stringify(viewport)};
+ doc.body.appendChild(script);
+ const wait=()=>new Promise(resolve=>setTimeout(resolve,200));
+ await wait();
+ if(frame.contentWindow.count!==0)throw Error('Radar started below viewport');
+ frame.style.top='100vh';
+ await wait();
+ if(frame.contentWindow.count!==0)throw Error('Radar started at boundary');
+ frame.style.top='0';
+ await wait();
+ if(frame.contentWindow.count!==1)throw Error('Expected one refresh when visible');
+ frame.style.top='120vh';
+ await wait();
+ if(frame.contentWindow.wrVisible())throw Error('Radar still visible after scroll');
+ frame.remove();
+}
 async function testTheme() {
  const root=document.getElementById('wetterradar-root');
  const style=document.documentElement.style;
@@ -92,9 +119,10 @@ layer.createTile({x:0,y:0,z:0},async (error,tile)=>{
  try {
   if(error)throw error;
   if(!(tile instanceof HTMLImageElement) || tile.crossOrigin!==null)throw Error('Rainbow must use native image tiles without Canvas/CORS');
+  await testViewport();
   await testTheme();
   testProviders();
-  document.getElementById('result').textContent='PASS automatic theme switching, real Chromium + Leaflet native Rainbow tiles and provider selection/reload/recovery';
+  document.getElementById('result').textContent='PASS offscreen iframe, automatic theme switching, real Chromium + Leaflet native Rainbow tiles and provider selection/reload/recovery';
  } catch(e){document.getElementById('result').textContent='FAIL '+e.message;}
 });
 </script></body></html>`;
