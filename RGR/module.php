@@ -94,11 +94,11 @@ class Regenradar extends IPSModuleStrict
     {
         switch ($Ident) {
             case 'RainbowTile':
-                $this->SendRainbowTile((string) $Value);
+                $this->QueueRadarRequest((string) $Value);
                 return;
 
             case 'RefreshRadar':
-                $this->UpdateRadar();
+                $this->QueueRadarRequest(null);
                 return;
 
             case 'ReloadHtml':
@@ -2917,7 +2917,37 @@ HTML;
     }
 
     // Nur freigegebene Frames der aktuellen Instanz bedienen. Der Browser liefert keine URL.
-    private function SendRainbowTile(string $value): void
+    // Die Visu erhält sofort die Bestätigung. Die Daten folgen über handleMessage.
+    private function QueueRadarRequest(?string $tile): void
+    {
+        $params = ['RadarID' => $this->InstanceID];
+        $script = 'RGR_UpdateRadar($_IPS["RadarID"]);';
+        if ($tile !== null) {
+            if (strlen($tile) > 512) return;
+            $request = json_decode($tile, true);
+            if (!is_array($request) || !is_string($request['id'] ?? null) ||
+                !preg_match('/^[a-z0-9-]{1,64}$/D', $request['id'])) return;
+            $params['RadarTile'] = $tile;
+            $script = 'RGR_SendRainbowTile($_IPS["RadarID"], $_IPS["RadarTile"]);';
+        }
+
+        try {
+            if (IPS_RunScriptTextEx($script, $params)) return;
+        } catch (Throwable $e) {
+            // Ein fehlgeschlagener Start darf keinen synchronen HTTP-Abruf auslösen.
+        }
+        $this->SendDebug('Radar', 'Hintergrundabruf konnte nicht gestartet werden', 0);
+        if ($tile !== null) {
+            $this->SendVisualizationMessage('tile', ['id' => $request['id'], 'status' => 503]);
+        } else {
+            $this->SendVisualizationMessage('radar', [
+                'provider' => $this->ReadPropertyString('RadarProvider'),
+                'frames' => [], 'error' => 'Radarabruf momentan nicht verfügbar'
+            ]);
+        }
+    }
+
+    public function SendRainbowTile(string $value): void
     {
         $request = json_decode($value, true);
         if (!is_array($request) || !is_string($request['id'] ?? null) ||

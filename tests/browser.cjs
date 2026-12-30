@@ -40,8 +40,8 @@ function wrSetText(id,text) {document.getElementById(id).textContent=text;}
 function requestAction(ident,value) {if(ident==='RainbowTile'){
  const req=JSON.parse(value);
  if(req.snapshot!==123 || req.offset!==0 || req.z!==0)throw Error('Invalid tile request');
- wrHandlePayload({type:'tile',data:{id:req.id,status:200,png:input.toDataURL().split(',')[1]}});
- return;
+ setTimeout(()=>wrHandlePayload({type:'tile',data:{id:req.id,status:200,png:input.toDataURL().split(',')[1]}}),750);
+ return Promise.resolve(true);
 }if(failAction)throw Error('Test transport failure');actions.push([ident,value]);}
 async function testViewport(){
  const frame=document.createElement('iframe');

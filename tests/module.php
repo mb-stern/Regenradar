@@ -53,6 +53,30 @@ function IPS_ApplyChanges($id) {
     check($id === $module->InstanceID, 'Wrong target instance');
     $module->ApplyChanges();
 }
+function IPS_RunScriptTextEx(string $script, array $params): bool {
+    if (!empty($GLOBALS['rejectWorker'])) return false;
+    $GLOBALS['workers'][] = [$script, $params];
+    return true;
+}
+function runWorker($instance): void {
+    check(count($GLOBALS['workers']) === 1, 'Exactly one pending request');
+    [$script, $params] = array_shift($GLOBALS['workers']);
+    check($params['RadarID'] === $instance->InstanceID, 'Correct instance');
+    check(!str_contains(json_encode($params), 'TEST_KEY'), 'No API key in worker arguments');
+    if (isset($params['RadarTile'])) {
+        check($script === 'RGR_SendRainbowTile($_IPS["RadarID"], $_IPS["RadarTile"]);', 'Static tile worker');
+        $instance->SendRainbowTile($params['RadarTile']);
+    } else {
+        check($script === 'RGR_UpdateRadar($_IPS["RadarID"]);', 'Static metadata worker');
+        $instance->UpdateRadar();
+    }
+}
+function requestTile($instance, string $tile): void {
+    $before = count($instance->requests);
+    $instance->RequestAction('RainbowTile', $tile);
+    check(count($instance->requests) === $before, 'No HTTP in tile action');
+    runWorker($instance);
+}
 function check(bool $condition, string $message): void {
     if (!$condition) throw new RuntimeException($message);
 }
@@ -256,25 +280,31 @@ $proxy->responses = [
 $page = $proxy->GetVisualizationTile();
 $proxy->ReloadHtml();
 check(count($proxy->requests) === 0, 'Preparing or reloading a hidden tile must not contact Rainbow');
-$proxy->UpdateRadar();
+$proxy->RequestAction('RefreshRadar', true);
+check(!$proxy->requests, 'No HTTP in refresh action');
+runWorker($proxy);
 $frames = end($proxy->messages)['data']['frames'];
 check(count($proxy->requests) === 1 && count($frames) === 37, 'First visible refresh fetches metadata once');
 check(str_contains($proxy->GetVisualizationTile(), '1792957800') && count($proxy->requests) === 1, 'Fresh metadata reused on reopen');
 check($frames[0]['snapshot'] === 1792950600 && $frames[36]['offset'] === 14400, 'Rainbow history and forecast');
 $tile = ['id'=>'a-1', 'snapshot'=>1792957800, 'offset'=>0, 'z'=>7, 'x'=>64, 'y'=>64];
+$rejectWorker = true;
+$proxy->RequestAction('RainbowTile', json_encode($tile));
+check(end($proxy->messages)['data']['status'] === 503 && count($proxy->requests) === 1, 'Worker failure without HTTP fallback');
+$rejectWorker = false;
 foreach ([['x'=>128], ['z'=>13], ['offset'=>1], ['snapshot'=>123]] as $invalid) {
-    $proxy->RequestAction('RainbowTile', json_encode($invalid + $tile));
+    requestTile($proxy, json_encode($invalid + $tile));
     check(end($proxy->messages)['data']['status'] >= 400, 'Reject tiles outside timeline or grid');
 }
 for ($i = 0; $i < 2; $i++) {
-    $proxy->RequestAction('RainbowTile', json_encode($tile));
+    requestTile($proxy, json_encode($tile));
     check(end($proxy->messages)['data']['png'] === base64_encode($png), 'Unchanged native PNG via SDK');
 }
 check(count($proxy->requests) === 2, 'PNG cache missed');
 check(!str_contains($page . json_encode([$proxy->attributes, $proxy->messages, $proxy->debug]), 'TEST_KEY_DO_NOT_PRINT'), 'No key in HTML, messages, attributes or debug');
 $proxy->responses = [['status'=>429, 'error'=>0, 'body'=>'']];
 foreach ([65,66] as $x) {
-    $proxy->RequestAction('RainbowTile', json_encode(['x'=>$x] + $tile));
+    requestTile($proxy, json_encode(['x'=>$x] + $tile));
     check(end($proxy->messages)['data']['status'] === 429, 'Observe server cooldown');
 }
 echo "PASS Rainbow server-side tiles, cache, scope, cooldown and key isolation\n";
@@ -292,14 +322,14 @@ check($budget->buffers['PNG.00'] === '' && $budget->buffers['PNG.ff'] === '' && 
 $small = str_pad($png, 2900, 'x');
 $budget->responses = array_fill(0, 128, ['status'=>200, 'error'=>0, 'body'=>$small]);
 for ($x = 0; $x < 128; $x++) {
-    $budget->RequestAction('RainbowTile', json_encode(['x'=>$x] + $tile));
+    requestTile($budget, json_encode(['x'=>$x] + $tile));
     check(end($budget->messages)['data']['status'] === 200, 'Tile delivery under cache pressure');
     check(array_sum(array_map('strlen', $budget->buffers)) < 100000, 'Total buffer budget exceeded');
 }
 $before = $budget->buffers;
 $large = str_pad($png, 48000, 'x');
 $budget->responses = [['status'=>200, 'error'=>0, 'body'=>$large]];
-$budget->RequestAction('RainbowTile', json_encode(['y'=>63] + $tile));
+requestTile($budget, json_encode(['y'=>63] + $tile));
 check(end($budget->messages)['data']['png'] === base64_encode($large) && $before === $budget->buffers, 'Large images must bypass cache intact');
 echo "PASS legacy cleanup, 128 tiles, large PNG bypass, buffer bytes: " . array_sum(array_map('strlen', $budget->buffers)) . PHP_EOL;
 
@@ -389,11 +419,11 @@ $automatic->responses = [
 $automatic->UpdateRadar();
 check(!str_contains($automatic->formUpdates['RainbowUsageInfo']['caption'], 'Monatskontingent'), 'Clear recovered snapshot error');
 foreach ([1,2] as $attempt) {
-    $automatic->RequestAction('RainbowTile', json_encode($tile));
+    requestTile($automatic, json_encode($tile));
     check(str_contains(end($automatic->messages)['data']['message'], 'Monatskontingent'), 'Tile error survives cooldown');
 }
 $automatic->buffers['RainbowPause'] = '';
-$automatic->RequestAction('RainbowTile', json_encode($tile));
+requestTile($automatic, json_encode($tile));
 check(!str_contains($automatic->formUpdates['RainbowUsageInfo']['caption'], 'Monatskontingent'), 'Clear recovered tile error');
 check(count($automatic->requests) === 7, 'No extra diagnostic request');
 $public = json_encode([$automatic->messages, $automatic->formUpdates, $automatic->debug]);
